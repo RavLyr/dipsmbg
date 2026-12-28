@@ -1,0 +1,8 @@
+{
+  "name": "dipsmbg-tools",
+  "private": true,
+  "description": "Helper login SSO + token Turnstile untuk dipsmbg",
+  "dependencies": {
+    "playwright": "^1.50.0"
+  }
+}

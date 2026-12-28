@@ -1,0 +1,26 @@
+# State & artefak sensitif — selalu di luar repo (default ~/.local/state/dipsmbg)
+.state/
+.state*/
+/state/
+/results/
+creds.env
+.env
+.env.*
+cookie_line.txt
+cookies*.txt
+*.cookie
+state_form.json
+tokens*.txt
+turnstile*.txt
+*.jpg
+*.jpeg
+*.png
+*.html
+
+# Runtime / dependensi
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+package-lock.json

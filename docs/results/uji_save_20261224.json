@@ -1,0 +1,105 @@
+{
+  "tanggal": "2026-12-24",
+  "zona": "WIB",
+  "target": "https://form.undip.ac.id/makanansehat/pendaftaran",
+  "akun": "akun uji mahasiswa",
+  "catatan": "Nilai field, cookie, dan token tanggal tidak dicatat. Semua uji memakai opsi tanggal disabled (21 Des 2026, kuota 47) karena tidak ada opsi enabled 09:57-10:13 WIB.",
+  "jadwal": {
+    "poll_mulai": "09:57",
+    "poll_selesai": "10:13",
+    "opsi_total": 12,
+    "opsi_enabled": 0,
+    "keterangan": "Opsi 21-23 Des 2026 semuanya disabled '##sudah lewat jadwal'; daftar 'Jadwal berikutnya' kosong."
+  },
+  "uji": [
+    {
+      "waktu": "10:04:00",
+      "aksi": "POST /makanansehat/pendaftaran/save",
+      "captcha_tervalidasi": false,
+      "cf_turnstile_response": "tidak ada",
+      "http": "303 -> 200 /makanansehat/pendaftaran",
+      "pesan_toastr": "Terjadi kesalahan. Captcha belum divalidasi.",
+      "riwayat_baris": 0,
+      "hasil": "ditolak"
+    },
+    {
+      "waktu": "10:08-10:09",
+      "aksi": "POST /makanansehat/pendaftaran/ajax_/validate_captcha",
+      "kondisi": "kode captcha kedaluwarsa",
+      "http": "200 application/json",
+      "respons": "{\"status\":\"error\",\"message\":\"Captcha telah expired. Silakan refresh captcha.\"}",
+      "hasil": "ditolak"
+    },
+    {
+      "waktu": "10:10:44",
+      "aksi": "POST /makanansehat/pendaftaran/ajax_/validate_captcha",
+      "kondisi": "kode captcha benar (dibaca manual)",
+      "http": "200 application/json",
+      "respons": "{\"status\":\"ok\",\"payload\":{\"validated\":true,\"message\":\"Captcha valid\"}}",
+      "hasil": "valid"
+    },
+    {
+      "waktu": "10:10:44",
+      "aksi": "POST /makanansehat/pendaftaran/save",
+      "captcha_tervalidasi": true,
+      "cf_turnstile_response": "tidak ada",
+      "tanggal": "opsi disabled (21 Des 2026, kuota 47)",
+      "http": "303 -> 200 /makanansehat/pendaftaran",
+      "pesan_toastr": "Terjadi kesalahan. Lengkapi captcha dengan baik.",
+      "riwayat_baris": 0,
+      "hasil": "ditolak"
+    },
+    {
+      "waktu": "10:11:25",
+      "aksi": "POST /makanansehat/pendaftaran/save",
+      "captcha_tervalidasi": false,
+      "cf_turnstile_response": "tidak ada",
+      "http": "303 -> 200 /makanansehat/pendaftaran",
+      "pesan_toastr": "Terjadi kesalahan. Captcha belum divalidasi.",
+      "hasil": "ditolak",
+      "catatan": "Menunjukkan flag validasi captcha dikonsumsi oleh POST /save sebelumnya."
+    },
+    {
+      "waktu": "10:11:26",
+      "aksi": "POST /makanansehat/pendaftaran/save",
+      "captcha_tervalidasi": false,
+      "cf_turnstile_response": "dummy-token-123",
+      "http": "303 -> 200 /makanansehat/pendaftaran",
+      "pesan_toastr": "Terjadi kesalahan. Captcha belum divalidasi.",
+      "hasil": "ditolak"
+    },
+    {
+      "waktu": "10:12:25",
+      "aksi": "POST /makanansehat/pendaftaran/ajax_/validate_captcha",
+      "kondisi": "kode captcha benar (dibaca manual)",
+      "http": "200 application/json",
+      "respons": "{\"status\":\"ok\",\"payload\":{\"validated\":true,\"message\":\"Captcha valid\"}}",
+      "hasil": "valid"
+    },
+    {
+      "waktu": "10:12:25",
+      "aksi": "POST /makanansehat/pendaftaran/save",
+      "captcha_tervalidasi": true,
+      "cf_turnstile_response": "dummy-token-123",
+      "tanggal": "opsi disabled (21 Des 2026, kuota 47)",
+      "http": "303 -> 200 /makanansehat/pendaftaran",
+      "pesan_toastr": "Terjadi kesalahan. Lengkapi captcha dengan baik.",
+      "hasil": "ditolak"
+    }
+  ],
+  "status_hipotesis": {
+    "M-01": "tidak terbukti (ditolak server: tanpa token / token dummy)",
+    "M-02": "tidak terbukti (ditolak server: captcha belum divalidasi)",
+    "M-03": "tidak terbukti (flag validasi captcha sekali pakai)",
+    "M-04": "belum diuji",
+    "M-05": "belum diuji formal (2 captcha berhasil dibaca manual)",
+    "M-06": "belum diuji",
+    "M-07": "belum diuji",
+    "M-08": "terbukti sebagian (validate_captcha tidak butuh Turnstile; dampak rendah)"
+  },
+  "riwayat_akhir": {
+    "waktu": "10:13:48",
+    "baris": 1,
+    "keterangan": "Hanya baris header; 0 tiket"
+  }
+}
