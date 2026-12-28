@@ -1,3 +1,6 @@
+# Catatan riset/analisis disimpan lokal (tidak dipublikasikan di repo)
+docs/
+
 # State & artefak sensitif — selalu di luar repo (default ~/.local/state/dipsmbg)
 .state/
 .state*/

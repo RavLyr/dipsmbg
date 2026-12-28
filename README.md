@@ -29,20 +29,14 @@ dipsmbg/
 │   ├── makanansehat_live.py     # fast runner: pre-validasi captcha -> poll -> /save
 │   ├── makanansehat_tui.py      # TUI interaktif (curses) + --snapshot
 │   └── try_save.py              # uji terkontrol POST /save (default dry-run)
-├── docs/
-│   ├── ANALISIS_BOT.md          # analisis kontrol anti-bot, hipotesis M-01..M-08
-│   ├── CAPTCHA_SOLVER.md        # anatomi captcha + solver + bukti uji
-│   ├── HASIL_UJI_SAVE.md        # hasil uji /save 24 Des 2026
-│   ├── HASIL_WAR_20261228.md    # kronologi sukses live 28 Des 2026 (10:00:02 WIB)
-│   ├── REFERENSI_SIAPDIPS.md    # analisis ekstensi komunitas siapdips + ide patch
-│   ├── SOLVER_TURNSTILE.md      # riset solver Turnstile & 2captcha
-│   ├── WAR_BOT.md               # panduan CLI/TUI + arsitektur
-│   └── results/                 # contoh hasil ter-sanitasi (tanpa PII)
 ├── requirements.txt
 ├── package.json
 ├── LICENSE
 └── README.md
 ```
+
+Catatan riset/analisis lengkap (anti-bot, bukti uji, kronologi war) tidak dipublikasikan
+di repo ini — disimpan sebagai arsip lokal.
 
 ---
 
@@ -112,9 +106,17 @@ Ketiganya independen: captcha tidak butuh Turnstile saat divalidasi, dan flag ca
 bertahan melewati `GET` halaman (uji ≥79 dtk). Karena itu token + captcha bisa
 disiapkan sebelum 10:00, dan jalur kritis saat jendela buka hanya 1× `GET` + 1× `POST /save`.
 
-Detail teknis: lihat [`docs/WAR_BOT.md`](docs/WAR_BOT.md),
-[`docs/CAPTCHA_SOLVER.md`](docs/CAPTCHA_SOLVER.md),
-[`docs/SOLVER_TURNSTILE.md`](docs/SOLVER_TURNSTILE.md).
+Catatan teknis:
+- **Turnstile** — token hanya keluar di browser headed yang men-scroll widget `.cf-turnstile`
+  ke viewport (headless kosong). Token single-use, TTL ±300 dtk, dan tidak terikat proses:
+  token dari browser bisa dipakai oleh request HTTP Python dengan sesi yang sama.
+- **Captcha** — kode 5 karakter disimpan di sesi server; `validate_captcha` men-set flag
+  `validated` sekali pakai yang dikonsumsi `/save`. Solver: ddddocr + fallback OpenCV,
+  diverifikasi lewat oracle `validate_captcha` (loop sampai `status:"ok"`).
+- **`tanggal`** — string opaque ±204 char, berubah tiap render; harus dikirim dari render
+  yang sama dengan deteksi opsi enabled.
+- **Timing** — pada 28 Des 2026 opsi enabled sudah tampil di render 09:59:59.046 WIB dan
+  tiket berhasil didapat 10:00:02.682 WIB (1× `POST /save`, kuota masih 100).
 
 ---
 
@@ -188,7 +190,8 @@ python3 tools/makanansehat_tui.py --auto-login --auto-war \
 
 Tombol: `↑/↓` pilih opsi, `Enter`/`s` submit (konfirmasi), `w` toggle auto-war,
 `r` refresh, `v` cek riwayat, `L` login ulang, `o` buka gambar captcha, `q` keluar.
-Detail lengkap: [`docs/WAR_BOT.md`](docs/WAR_BOT.md).
+TUI memakai sesi & helper yang sama dengan CLI; opsi dicocokkan ulang lewat
+`(tanggal, lokasi)` karena nilai `tanggal` berubah tiap render.
 
 ---
 
@@ -209,7 +212,8 @@ Captcha kustom di halaman form:
   **oracle loop** (gambar baru → tebak → `validate_captcha` → ulangi sampai ok;
   rata-rata 1–2 percobaan, ~0.2–0.45 dtk).
 
-Detail: [`docs/CAPTCHA_SOLVER.md`](docs/CAPTCHA_SOLVER.md).
+Catatan: `--captcha-mode ocr` di CLI/TUI memakai Tesseract (best-effort, belum terkalibrasi);
+solver yang teruji live adalah `tools/captcha_solver.py` (ddddocr) di `tools/makanansehat_live.py`.
 
 ---
 
