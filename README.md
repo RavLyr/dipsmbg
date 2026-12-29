@@ -6,13 +6,16 @@ Toolkit otomasi pendaftaran **Makanan Sehat (Food Truck) UNDIP** di
 Repo ini berisi kumpulan tool yang bisa dipakai ulang untuk:
 
 - login SSO UNDIP → `form.undip.ac.id` → sesi `form_app_session` (Playwright/Chromium),
-- mengambil token **Cloudflare Turnstile** lewat browser headed,
+- mengambil token **Cloudflare Turnstile** lewat browser headed, termasuk banyak akun sekaligus,
 - menyelesaikan **captcha gambar 5 karakter** dengan ddddocr + oracle server,
 - memantau opsi tanggal/lokasi dan mengirim `POST /save` saat jendela 10:00–11:00 WIB,
-- TUI interaktif untuk pemakaian manual dan CLI untuk scripting/terjadwal.
+- **TUI Textual** (single & batch): kelola akun, monitor sesi + alert/login ulang otomatis,
+  satu tombol untuk menjalankan war sampai QR tiket siap, log berwarna, QR ASCII/PNG,
+  dan kirim QR ke Telegram per akun.
 
-Semua state sensitif (kredensial, cookie, token, hasil mentah) disimpan di **luar repo**,
-pada state dir `~/.local/state/dipsmbg` (bisa dioverride lewat `DIPSMBG_STATE_DIR`).
+Semua state sensitif (kredensial, cookie, token, hasil mentah, tiket/QR) disimpan di
+**luar repo**, pada state dir `~/.local/state/dipsmbg` (bisa dioverride lewat
+`DIPSMBG_STATE_DIR`).
 
 ---
 
@@ -22,12 +25,18 @@ pada state dir `~/.local/state/dipsmbg` (bisa dioverride lewat `DIPSMBG_STATE_DI
 dipsmbg/
 ├── tools/
 │   ├── paths.py                 # resolusi state dir default
+│   ├── accounts.py              # model akun + accounts.json + pemetaan lokasi 1-4
+│   ├── sessions.py              # sesi per akun: cek, login ulang, token Turnstile
 │   ├── form_cookie.js           # login SSO -> form_app_session (state + cookie line)
-│   ├── turnstile_get.js         # ambil token Turnstile via Chromium headed
+│   ├── turnstile_get.js         # ambil token Turnstile via Chromium headed (single)
+│   ├── turnstile_multi.js       # token Turnstile banyak akun (1 browser, context per akun)
 │   ├── captcha_solver.py        # solver captcha ddddocr + fallback OpenCV
 │   ├── makanansehat_war.py      # core client + CLI dasar (dry-run/execute)
 │   ├── makanansehat_live.py     # fast runner: pre-validasi captcha -> poll -> /save
-│   ├── makanansehat_tui.py      # TUI interaktif (curses) + --snapshot
+│   ├── makanansehat_batch.py    # orkestrator batch (CLI + engine untuk TUI)
+│   ├── makanansehat_tui.py      # TUI Textual (single/batch) + --snapshot
+│   ├── qr_utils.py              # parse tiket dari riwayat + QR PNG/ASCII
+│   ├── telegram_sender.py       # kirim PNG QR ke Telegram (opsional)
 │   └── try_save.py              # uji terkontrol POST /save (default dry-run)
 ├── requirements.txt
 ├── package.json
@@ -44,8 +53,9 @@ di repo ini — disimpan sebagai arsip lokal.
 
 Kebutuhan:
 
-- **Python 3.10+** — `requests`, `beautifulsoup4`, `ddddocr` (menarik onnxruntime + OpenCV headless)
-- **Node.js 18+** — `playwright` (untuk `form_cookie.js` & `turnstile_get.js`)
+- **Python 3.10+** — `requests`, `beautifulsoup4`, `ddddocr` (menarik onnxruntime + OpenCV headless),
+  `textual` (TUI), `segno` (QR PNG + ASCII)
+- **Node.js 18+** — `playwright` (untuk `form_cookie.js`, `turnstile_get.js`, `turnstile_multi.js`)
 - **Chromium** — via Playwright (`npx playwright install chromium`) atau browser sistem
   (`CHROME_BIN=/path/ke/chrome`). Untuk Turnstile butuh **mode headed** (ada display X11/Wayland;
   di WSL pakai WSLg, mis. `DISPLAY=:0`).
@@ -58,6 +68,8 @@ npm install                # playwright (atau set PLAYWRIGHT_MODULE ke instalasi
 
 Bila Chromium Playwright belum ada: `npx playwright install chromium`.
 `CHROME_BIN` dan `PLAYWRIGHT_MODULE` opsional; semua skrip mencari lokasi standar dulu.
+Bila dependensi Python dipasang di direktori terpisah (bukan site-packages aktif),
+set `PYLIBS_DIR=/path/ke/site-packages` supaya modulnya ikut di-import.
 
 ---
 
@@ -69,17 +81,21 @@ Default: `~/.local/state/dipsmbg` (atau `$XDG_STATE_HOME/dipsmbg`), override den
 export DIPSMBG_STATE_DIR="$HOME/.local/state/dipsmbg"
 ```
 
-Isi yang dibuat tool:
+Isi yang dibuat tool (semua di luar repo, file sensitif mode 600):
 
-| File | Isi | Mode |
+| File / Dir | Isi | Mode |
 |---|---|---|
-| `creds.env` | `SSO_EMAIL=...`, `SSO_PASSWORD=...` (dibuat manual) | 600 |
-| `state_form.json` | storageState Playwright (sesi SSO/form) | 600 |
+| `creds.env` | `SSO_EMAIL=...`, `SSO_PASSWORD=...` (dibuat manual, untuk single CLI) | 600 |
+| `state_form.json` | storageState Playwright sesi single akun | 600 |
 | `cookie_line.txt` | satu baris cookie `form_app_session=...; TS...=...` | 600 |
-| `tokens_live.txt` | token Turnstile, satu per baris | 600 |
-| `results/` | HTML mentah / JSON hasil / gambar captcha | 700/600 |
+| `tokens_live.txt` | token Turnstile single akun, satu per baris | 600 |
+| `accounts.json` | daftar akun batch (email, password, lokasi, chat_id, fallback) | 600 |
+| `accounts/<alias>/` | sesi terisolasi per akun: `state_form.json`, `cookie_line.txt`, `tokens_live.txt`, `session.json` | 700/600 |
+| `tickets/<YYYYMMDD>/<alias>.png` | QR tiket hasil war per akun | 600 |
+| `telegram.env` | `TELEGRAM_BOT_TOKEN=...` (opsional, dibuat manual) | 600 |
+| `results/` | JSON hasil batch, HTML mentah, `tui_YYYYMMDD.log` (tanpa password/cookie/token/payload QR) | 700/600 |
 
-Siapkan kredensial sekali (jangan pernah commit):
+Siapkan kredensial single akun sekali (jangan pernah commit):
 
 ```bash
 mkdir -p ~/.local/state/dipsmbg && chmod 700 ~/.local/state/dipsmbg
@@ -100,6 +116,7 @@ chmod 600 ~/.local/state/dipsmbg/creds.env
 [3] Captcha   gambar 5 karakter -> validate_captcha   (flag sesi sekali pakai)
 [4] Submit    POST /makanansehat/pendaftaran/save     (hanya 10:00:00–11:00:00 WIB)
 [5] Verifikasi GET /makanansehat/pendaftaran/riwayat  (baris baru = tiket didapat)
+[6] QR        ambil data-id .qr-container di riwayat -> PNG/ASCII
 ```
 
 Ketiganya independen: captcha tidak butuh Turnstile saat divalidasi, dan flag captcha
@@ -115,8 +132,73 @@ Catatan teknis:
   diverifikasi lewat oracle `validate_captcha` (loop sampai `status:"ok"`).
 - **`tanggal`** — string opaque ±204 char, berubah tiap render; harus dikirim dari render
   yang sama dengan deteksi opsi enabled.
+- **QR tiket** — di halaman `riwayat`, tiket terbaru punya
+  `<div class="qr-container" data-id="...">` (payload dirender client-side oleh qrcodejs).
+  Tool mengambil `data-id`, lalu menggambar QR sendiri dengan `segno` (PNG + ASCII half-block).
+  Payload QR bersifat pribadi (setara tiket) — tidak pernah ditulis ke log/JSON hasil.
 - **Timing** — pada 28 Des 2026 opsi enabled sudah tampil di render 09:59:59.046 WIB dan
   tiket berhasil didapat 10:00:02.682 WIB (1× `POST /save`, kuota masih 100).
+
+---
+
+## Mode batch: `accounts.json`
+
+Batch = N sesi terisolasi (sesi, cookie, token, captcha, dan slot sendiri per akun).
+Kuota per lokasi diperhitungkan; **1 akun = 1 tiket per tanggal**.
+
+Lokasi selalu dipilih dari 4 opsi bernomor (bukan teks bebas):
+
+| No | Lokasi |
+|---|---|
+| 1 | Pendopo FSM |
+| 2 | Student Center |
+| 3 | Imam Bardjo (`Auditorium Imam Bardjo, S.H.`) |
+| 4 | SA-MWA (`Halaman Parkir Gedung SA-MWA`) |
+
+File `$DIPSMBG_STATE_DIR/accounts.json` (mode 600), format list akun (atau
+`{"accounts": [...]}`):
+
+```json
+[
+  {
+    "alias": "aku",
+    "email": "email1@students.undip.ac.id",
+    "password": "password-sso",
+    "lokasi": 3,
+    "fallback": [1, 2],
+    "chat_id": "",
+    "enabled": true
+  },
+  {
+    "alias": "teman",
+    "email": "email2@students.undip.ac.id",
+    "password": "password-sso",
+    "lokasi": 2,
+    "chat_id": "123456789"
+  }
+]
+```
+
+Aturan:
+
+- `alias` unik, huruf kecil/angka/`_`/`-`, maksimal 24 karakter (kosong = otomatis dari email).
+- `lokasi` wajib angka 1–4 (string `"3"` atau nama lokasi juga dinormalisasi saat load).
+- **Strict per akun**: war hanya memilih opsi lokasi yang diminta dan sedang `enabled`
+  (kuota tersedia). Bila tidak ada, akun itu gagal — tidak diam-diam pindah lokasi.
+- `fallback` opsional (list angka, mis. `[1, 2]`): urutan prioritas alternatif yang
+  **diizinkan** dicoba bila lokasi utama penuh/disabled.
+- `chat_id` opsional: kalau diisi dan `telegram.env`/`TELEGRAM_BOT_TOKEN` tersedia,
+  PNG QR otomatis dikirim ke chat tersebut setelah tiket didapat.
+- `enabled: false` membuat akun dilewati tanpa dihapus.
+
+Bot Telegram (opsional):
+
+```bash
+cat > ~/.local/state/dipsmbg/telegram.env <<'EOF'
+TELEGRAM_BOT_TOKEN=token-bot-telegram
+EOF
+chmod 600 ~/.local/state/dipsmbg/telegram.env
+```
 
 ---
 
@@ -124,7 +206,7 @@ Catatan teknis:
 
 Semua perintah dari root repo. Waktu memakai **WIB** (`Asia/Jakarta`).
 
-### 1. Login SSO → simpan sesi form
+### 1. Login SSO → simpan sesi form (single akun CLI)
 
 ```bash
 node tools/form_cookie.js
@@ -132,14 +214,16 @@ node tools/form_cookie.js
 # opsional: --headed (lihat browser), --print-cookie (stdout, hati-hati log)
 ```
 
-Atau biar Python yang memanggil login otomatis: pakai `--auto-login` pada
-`makanansehat_war.py` / `makanansehat_tui.py` / `makanansehat_live.py`.
+`makanansehat_war.py` / `makanansehat_live.py` punya `--auto-login` untuk memanggil login
+otomatis. Untuk mode batch/TUI, login ulang per akun memakai `accounts/<alias>/` dan
+dipicu otomatis saat sesi habis.
 
 ### 2. Cek halaman (dry-run, tanpa POST)
 
 ```bash
 python3 tools/makanansehat_war.py --dry-run
-python3 tools/makanansehat_tui.py --snapshot     # ringkasan opsi + riwayat
+python3 tools/makanansehat_tui.py --snapshot     # ringkasan sesi + opsi tiap akun (non-TUI)
+python3 tools/makanansehat_batch.py --check-sessions
 ```
 
 ### 3. Ambil token Turnstile (headed, ~20–27 dtk/token)
@@ -158,7 +242,15 @@ done
 # simpan yang terbaru dulu ke tokens_live.txt (1 token per baris)
 ```
 
-### 4. War live (contoh 28 Des 2026)
+Untuk batch, `turnstile_multi.js` mengambil token banyak akun sekaligus (satu browser
+Chromium headed, satu context per akun dengan `storageState` masing-masing):
+
+```bash
+# jobs-file JSON (mode 600), token hanya ditulis ke file `out`, tidak pernah ke stdout
+node tools/turnstile_multi.js --jobs-file /path/jobs.json --timeout 45 --concurrency 2
+```
+
+### 4. War live single akun (contoh 28 Des 2026)
 
 ```bash
 export DIPSMBG_STATE_DIR="$HOME/.local/state/dipsmbg"
@@ -178,24 +270,68 @@ Runner akan:
    + token Turnstile; cek `riwayat` (baris bertambah = sukses),
 4. kalau gagal: render ulang, re-validasi captcha, pakai token cadangan berikutnya.
 
-### 5. TUI manual
+### 5. Batch headless (CLI)
 
 ```bash
-python3 tools/makanansehat_tui.py --auto-login
-# auto-war:
-python3 tools/makanansehat_tui.py --auto-login --auto-war \
-  --lokasi "Auditorium Imam Bardjo" \
-  --turnstile-token-file "$DIPSMBG_STATE_DIR/tokens_live.txt"
+python3 tools/makanansehat_batch.py --check-sessions
+python3 tools/makanansehat_batch.py --target 10:00
+python3 tools/makanansehat_batch.py --now          # langsung jalan (dalam jendela 10:00-11:00)
 ```
 
-Tombol: `↑/↓` pilih opsi, `Enter`/`s` submit (konfirmasi), `w` toggle auto-war,
-`r` refresh, `v` cek riwayat, `L` login ulang, `o` buka gambar captcha, `q` keluar.
-TUI memakai sesi & helper yang sama dengan CLI; opsi dicocokkan ulang lewat
-`(tanggal, lokasi)` karena nilai `tanggal` berubah tiap render.
+Opsi lain: `--accounts-file PATH` (default `$DIPSMBG_STATE_DIR/accounts.json`),
+`--no-telegram`, `--no-auto-relogin`, `--poll 0.12`, `--max-attempts 4`, `--out-dir DIR`.
+Tiap akun dijalankan di thread sendiri dan kegagalan satu akun tidak menghentikan akun lain.
+Hasil ditulis ke `$STATE/results/batch_<tanggal>_<jam>.json` (tanpa password/cookie/token/payload QR).
+
+### 6. TUI Textual (single & batch)
+
+```bash
+python3 tools/makanansehat_tui.py
+python3 tools/makanansehat_tui.py --target 10:00
+python3 tools/makanansehat_tui.py --accounts-file ~/.local/state/dipsmbg/accounts.json
+python3 tools/makanansehat_tui.py --no-monitor --monitor-interval 60
+```
+
+Alur TUI:
+
+1. **Menu utama** (tampilan datar/minimal): `↑↓` pilih lalu `Enter` — `1 Single account`,
+   `2 Batch / banyak akun`, `3 Keluar` (`q` juga keluar). Semua layar memakai header satu
+   baris dengan watermark `◆ DHANXXII` dan footer berisi tombol pintas.
+2. **Single**: isi alias, email SSO, password, pilih lokasi 1–4 (radio 2×2), fallback
+   opsional, `chat_id` Telegram opsional → simpan → dashboard.
+   **Batch**: tambah akun satu per satu lewat form, atau muat file JSON.
+   Tabel akun menampilkan alias, email, lokasi, chat id; arahkan kursor ke baris lalu
+   ubah lokasi via pilihan 1–4, hapus akun, atau muat ulang JSON. Satu tombol
+   `▶ Mulai War` membawa semua akun ke dashboard.
+3. **Dashboard**: saat dibuka langsung memeriksa sesi semua akun (loading state + spinner),
+   lalu monitor berkala ±60 dtk. Sesi hijau `OK <umur>`; merah `HABIS` + alert + login ulang
+   otomatis (bisa juga manual dengan `L`). Status per akun:
+   `Sesi → Token → Captcha → Poll → Save → QR`.
+4. Tekan **`S` / tombol ▶ MULAI WAR** (satu tombol) untuk menjalankan orkestrator:
+   - preflight + checkpoint sesi (termasuk T-2 menit sebelum target),
+   - generate token Turnstile per akun (`turnstile_multi.js`, headed) sekitar T-3m20,
+   - pre-validasi captcha ~T-12 dtk, poll `GET` mulai ~T-4 dtk,
+   - `POST /save` paralel per akun saat opsi lokasi enabled,
+   - verifikasi `riwayat` → ambil QR → simpan PNG di `$STATE/tickets/<YYYYMMDD>/<alias>.png`
+     → kirim Telegram bila `chat_id` dan bot token tersedia.
+   Kegagalan tiap akun terisolasi; akun lain lanjut.
+5. **Log berwarna** di panel bawah (`[jam] [alias] [OK|WARN|ERR] pesan`), auto-scroll;
+   error terakhir ditempel di baris merah di atas log; log juga ditulis ke
+   `$STATE/results/tui_<YYYYMMDD>.log` (tanpa password/cookie/token/payload QR).
+6. Setelah selesai: `q` atau `Enter` (di tabel) membuka QR ASCII; di modal QR:
+   `s` / tombol **Simpan PNG** menyimpan ulang PNG, tombol **Kirim Telegram** mengirim QR.
+   Di dashboard: `v` refresh riwayat akun terpilih, `r` cek sesi, `l` login ulang akun
+   terpilih, `t` kirim Telegram, `Esc` kembali.
+
+Binding dashboard: `S` Mulai · `R` Cek sesi · `L` Login ulang · `Q` QR · `V` Riwayat ·
+`T` Telegram · `Esc` Kembali. Modal QR: `S` Simpan PNG · `Esc` Tutup.
+
+Opsi CLI TUI: `--target HH:MM` (default 10:00), `--accounts-file`, `--no-telegram`,
+`--no-monitor`, `--monitor-interval`, `--no-auto-relogin`, `--snapshot`.
 
 ---
 
-## Jadi apa isi "suruh masukin huruf-huruf"?
+## Captcha 5 karakter
 
 Captcha kustom di halaman form:
 
@@ -212,8 +348,9 @@ Captcha kustom di halaman form:
   **oracle loop** (gambar baru → tebak → `validate_captcha` → ulangi sampai ok;
   rata-rata 1–2 percobaan, ~0.2–0.45 dtk).
 
-Catatan: `--captcha-mode ocr` di CLI/TUI memakai Tesseract (best-effort, belum terkalibrasi);
-solver yang teruji live adalah `tools/captcha_solver.py` (ddddocr) di `tools/makanansehat_live.py`.
+Catatan: `--captcha-mode ocr` di CLI single memakai Tesseract (best-effort, belum
+terkalibrasi); solver yang teruji live adalah `tools/captcha_solver.py` (ddddocr) dan
+dipakai juga oleh orkestrator batch/TUI.
 
 ---
 
@@ -225,8 +362,11 @@ solver yang teruji live adalah `tools/captcha_solver.py` (ddddocr) di `tools/mak
   ambil dari render terakhir yang sama dengan deteksi opsi.
 - Opsi tanggal/lokasi muncul saat jendela pendaftaran buka (10:00–11:00 WIB; saat uji
   28 Des opsi sudah tampil di render 09:59:59.046).
+- Sesi `form_app_session` diduga TTL ±2 jam; TUI memantau umur sesi + menampilkan WARN
+  bila tua dan relogin otomatis saat terdeteksi habis. Tidak ada keep-alive paksa.
 - Jangan commit/`bagikan` isi state dir: `creds.env`, `state_form.json`,
-  `cookie_line.txt`, `tokens_live.txt`, `results/` berisi sesi/PII.
+  `cookie_line.txt`, `tokens_live.txt`, `accounts.json`, `accounts/`, `tickets/`,
+  `telegram.env`, `results/` berisi sesi/PII/tiket.
 
 ## Lisensi
 

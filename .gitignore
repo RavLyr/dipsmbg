@@ -15,6 +15,9 @@ cookies*.txt
 state_form.json
 tokens*.txt
 turnstile*.txt
+accounts.json
+telegram.env
+tickets/
 *.jpg
 *.jpeg
 *.png

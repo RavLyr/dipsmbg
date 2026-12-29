@@ -1,1165 +1,1323 @@
 #!/usr/bin/env python3
-"""makanansehat_tui.py — TUI war pendaftaran Makanan Sehat UNDIP (form.undip.ac.id).
+"""makanansehat_tui.py — TUI war Makanan Sehat UNDIP (Textual, gaya minimal).
 
-Untuk dipakai manual: sesi SSO otomatis (form_cookie.js), daftar opsi tanggal
-ter-update tiap poll, pilih tanggal/lokasi, lalu submit lewat endpoint langsung:
-  GET  /makanansehat/pendaftaran                (fields + opsi tanggal + captcha t)
-  GET  /makanansehat/pendaftaran/captcha_image
-  POST /makanansehat/pendaftaran/ajax_/validate_captcha
-  POST /makanansehat/pendaftaran/save           (multipart + cf-turnstile-response)
-  GET  /makanansehat/pendaftaran/riwayat        (verifikasi tiket baru)
+Alur:
+  1. Pilih mode: Single account atau Batch (banyak akun).
+  2. Single: isi kredensial SSO + pilih lokasi 1-4. Batch: tambah akun satu-satu
+     atau muat file JSON; daftar tersimpan di $DIPSMBG_STATE_DIR/accounts.json.
+  3. Dashboard: status sesi per akun (dipantau berkala + alert + login ulang
+     otomatis bila habis), status token/captcha/status/tiket/QR, tombol
+     MULAI WAR (satu tombol) menjalankan semuanya sampai QR siap:
+       preflight sesi -> generate token Turnstile -> pre-validasi captcha ->
+       poll GET -> POST /save -> verifikasi riwayat -> QR PNG + Telegram.
+  4. Log berwarna di panel bawah; QR bisa dilihat dari tabel (tombol QR).
 
-Cara pakai singkat (dari root repo):
-  source "$DIPSMBG_STATE_DIR/creds.env"    # default ~/.local/state/dipsmbg/creds.env
-  python3 tools/makanansehat_tui.py --auto-login
-  python3 tools/makanansehat_tui.py --auto-login --auto-war --lokasi "Student Center" \
-      --turnstile-token-file "$DIPSMBG_STATE_DIR/tokens_live.txt"
-  python3 tools/makanansehat_tui.py --snapshot
+Pemakaian:
+  python3 tools/makanansehat_tui.py
+  python3 tools/makanansehat_tui.py --target 10:00
+  python3 tools/makanansehat_tui.py --snapshot      # non-TUI, cek sesi + opsi
 
-Tombol:
-  ↑/↓/jk pilih opsi   PgUp/PgDn   g/G awal/akhir
-  Enter/s submit opsi terpilih (konfirmasi y/n; opsi disabled minta konfirmasi khusus)
-  w       toggle auto-war: begitu ada opsi enabled yang cocok --lokasi, langsung submit
-  r       refresh halaman sekarang        v  cek jumlah baris riwayat
-  L       login ulang SSO (form_cookie.js)   o  buka gambar captcha terakhir
-  q       keluar
-
-Token Turnstile (single-use, TTL ±300 dtk) diambil berurutan dari:
-  --turnstile-token  |  --turnstile-token-file  |  --turnstile-cmd  |  --turnstile-api
-  jika tidak ada semua: diminta tempel manual saat submit (boleh kosong = tanpa token).
-Captcha kustom 5 karakter:
-  --captcha-mode prompt  (default: gambar dibuka via xdg-open, OCR dipakai sebagai saran Enter)
-  --captcha-mode ocr     (langsung pakai saran OCR)
-  --captcha-mode api     (2captcha image; butuh TWO_CAPTCHA_KEY)
-
-Log tidak mencetak nama/NIM/telepon/cookie/nilai `tanggal`/token.
-HTML respons /save dan gambar captcha disimpan di --out-dir (mode 600, di luar repo).
+Dependensi: textual, segno (lihat requirements.txt). Bila dipasang di luar
+site-packages (mis. /tmp/opencode/pylibs), set PYLIBS_DIR.
 """
 from __future__ import annotations
 
 import argparse
-import contextlib
-import curses
-import io
 import os
-import re
-import shutil
-import subprocess
+import queue
 import sys
-import textwrap
+import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+_pylibs = os.environ.get("PYLIBS_DIR", "")
+if _pylibs and Path(_pylibs).is_dir() and _pylibs not in sys.path:
+    sys.path.insert(0, _pylibs)
 
-from makanansehat_war import (  # noqa: E402
-    FormClient,
-    Option,
-    SessionExpired,
-    WarError,
-    count_riwayat_rows,
-    do_login,
-    extract_toastr,
-    load_cookies,
-    make_client,
-    now_wib,
-    parse_page,
-    pick_option,
-    save_artifact,
-    solve_captcha_api,
-    solve_captcha_ocr,
-    solve_turnstile_2captcha,
+from rich.markup import escape  # noqa: E402
+from rich.text import Text  # noqa: E402
+from textual.app import App, ComposeResult  # noqa: E402
+from textual.binding import Binding  # noqa: E402
+from textual.containers import Horizontal, Vertical, VerticalScroll  # noqa: E402
+from textual.screen import ModalScreen, Screen  # noqa: E402
+from textual.widgets import (  # noqa: E402
+    Button,
+    DataTable,
+    Footer,
+    Input,
+    LoadingIndicator,
+    OptionList,
+    RadioButton,
+    RadioSet,
+    RichLog,
+    Static,
 )
-from paths import state_path  # noqa: E402
+from textual.widgets.option_list import Option  # noqa: E402
+
+import accounts as A  # noqa: E402
+import makanansehat_war as W  # noqa: E402
+import qr_utils as QR  # noqa: E402
+import sessions as S  # noqa: E402
+import telegram_sender as TG  # noqa: E402
+from makanansehat_batch import (  # noqa: E402
+    WIB,
+    WarConfig,
+    WarEngine,
+    next_war_target,
+    now_wib,
+)
+from paths import state_dir  # noqa: E402
+
+ACCENT = "#5eead4"
+DIM = "#64748b"
+TEXT = "#e2e8f0"
+OK = "#34d399"
+WARN = "#fbbf24"
+ERR = "#fb7185"
+INFO = "#7dd3fc"
+ALIAS = "#c084fc"
+
+LEVEL_ICON = {
+    "ERR": ("✖", f"bold {ERR}"),
+    "WARN": ("⚠", f"bold {WARN}"),
+    "OK": ("✔", f"bold {OK}"),
+    "INFO": ("›", INFO),
+}
+
+CSS = """
+Screen { background: transparent; color: #e2e8f0; }
+
+/* header satu baris + garis tipis */
+.header { height: 2; padding: 0 1; border-bottom: solid #1e293b; }
+.hdr-title { width: 1fr; height: 1; }
+.hdr-wm { width: auto; height: 1; color: #5eead4; text-style: bold; }
+
+/* tombol datar */
+Button { height: 1; min-width: 0; width: auto; padding: 0 1; margin: 0;
+         border: none; background: transparent; color: #cbd5e1; text-style: none; }
+Button:hover { background: #1e293b; color: #f8fafc; }
+Button:focus { background: #5eead4 22%; color: #f8fafc; text-style: bold; }
+Button.-primary { color: #5eead4; text-style: bold; }
+Button.-success { color: #34d399; text-style: bold; }
+Button.-error { color: #fb7185; }
+Button:disabled { color: #475569; background: transparent; text-style: none; }
+
+/* input 1 baris tanpa kotak; fokus ditandai latar lembut */
+Input { height: 1; padding: 0 1; border: none; background: transparent; color: #e2e8f0; }
+Input:focus { background: #17263f; }
+Input.-invalid { background: #33121f; }
+Input > .input--placeholder { color: #475569; }
+
+/* radio 2x2 */
+RadioSet { layout: grid; grid-size: 2 2; grid-columns: 1fr 1fr; height: 2; width: 1fr;
+           background: transparent; border: none; padding: 0; }
+RadioSet:focus { background-tint: #ffffff 0%; }
+RadioSet RadioButton { height: 1; padding: 0; background: transparent; border: none; width: 1fr; }
+RadioSet RadioButton:focus { border: none; background-tint: #ffffff 0%; }
+RadioSet > RadioButton > .toggle--button { background: transparent; color: #475569; }
+RadioSet > RadioButton.-on > .toggle--button { background: transparent; color: #5eead4; }
+RadioSet > RadioButton > .toggle--label { background: transparent; }
+RadioSet:focus > RadioButton.-selected > .toggle--label { background: #5eead4 22%; color: #f8fafc; }
+
+/* form */
+#form-scroll { height: 1fr; padding: 1 2; }
+#form { width: 80; max-width: 100%; height: auto; }
+.field { height: auto; margin-bottom: 1; }
+.field-label { width: 12; height: 1; color: #64748b; padding: 0 1; }
+.field Input { width: 1fr; }
+#form-error { height: 1; color: #fb7185; margin-top: 1; padding: 0 1; }
+.btn-row { height: 1; margin-top: 1; padding: 0 1; }
+.btn-row Button { margin-right: 1; }
+
+/* menu utama */
+#home { height: 1fr; padding: 2 3; }
+#menu { width: 64; height: auto; }
+#menu > .option-list--option { padding: 0 1; }
+#menu > .option-list--option-highlighted { background: #5eead4 18%; }
+.hint { color: #475569; height: 1; margin-top: 1; }
+
+/* batch */
+#batch-body { height: 1fr; padding: 1 2; }
+#accounts-table { height: 1fr; margin-bottom: 1; }
+#batch-loc-row { height: auto; margin-bottom: 1; }
+#json-row { height: 1; margin-top: 1; }
+#json-row Input { width: 1fr; }
+#json-row Button { margin-left: 1; }
+#batch-error { height: 1; color: #fb7185; margin-top: 1; padding: 0 1; }
+
+/* tabel datar */
+DataTable { background: transparent; border: none; }
+DataTable > .datatable--header { background: transparent; color: #64748b; text-style: none; }
+DataTable > .datatable--cursor { background: #5eead4 18%; color: #f8fafc; }
+DataTable > .datatable--even-row { background: transparent; }
+DataTable > .datatable--fixed { background: transparent; }
+DataTable:focus > .datatable--header { background: transparent; }
+DataTable:focus > .datatable--cursor { background: #5eead4 22%; color: #f8fafc; }
+
+/* dashboard */
+#dash-root { height: 1fr; }
+#info-row { height: 1; padding: 0 1; margin-bottom: 1; }
+#countdown { width: 1fr; height: 1; color: #7dd3fc; }
+#summary-box { width: auto; height: 1; color: #64748b; }
+#status-table { height: 1fr; margin: 0 1; }
+#controls { height: 1; padding: 0 1; margin-top: 1; }
+#loading-row { height: 1; padding: 0 1; margin-top: 1; }
+#loading-ind { width: 2; height: 1; color: #5eead4; }
+#loading-text { width: 1fr; height: 1; padding-left: 1; color: #94a3b8; }
+#last-err { height: 1; padding: 0 1; color: #fb7185; }
+#log-pane { height: 9; margin: 1 1 0 1; padding: 0 1; background: transparent;
+            border-top: solid #1e293b; }
+#log-pane:focus { background-tint: #ffffff 0%; }
+
+/* modal QR */
+QRModal { align: center middle; background: #000000 70%; }
+#qr-card { width: 76; max-width: 96%; height: 90%; background: #0b1220;
+           border: round #5eead4; padding: 1 2; }
+#qr-title { height: 1; }
+#qr-scroll { height: 1fr; }
+#qr-art { width: 100%; height: auto; content-align: center top; }
+#qr-meta { height: auto; color: #94a3b8; margin-top: 1; }
+#qr-buttons { height: 1; margin-top: 1; }
+#qr-buttons Button { margin-right: 1; }
+
+Footer { background: transparent; }
+"""
+
+
+def _fmt_clock(ts: float) -> str:
+    return datetime.fromtimestamp(ts, WIB).strftime("%H:%M:%S")
+
+
+def _topbar(title: str) -> Horizontal:
+    return Horizontal(
+        Static(Text.assemble(("◆ dipsmbg", f"bold {ACCENT}"), (f"  {title}", "#94a3b8")),
+               classes="hdr-title"),
+        Static("◆ DHANXXII", classes="hdr-wm"),
+        classes="header",
+    )
+
+
+def _tone(value: str) -> str:
+    v = value.strip()
+    if not v or v == "-":
+        return DIM
+    if v.startswith(("OK", "VALID", "QR OK", "SUKSES")):
+        return OK
+    if v.startswith(("HABIS", "GAGAL", "ERR", "FAIL")) or "TIDAK" in v:
+        return ERR
+    if v.startswith(("LOGIN", "CEK")) or v in ("menunggu", "WARN"):
+        return WARN
+    return TEXT
+
+
+def _cell(value: str) -> Text:
+    s = str(value)
+    return Text(s, style=_tone(s))
+
+
+def select_radio(radio: RadioSet, index: int) -> None:
+    """Pilih RadioButton ke-index (0-3); RadioSet tidak punya setter pressed_index."""
+    buttons = list(radio.query(RadioButton))
+    if 0 <= index < len(buttons) and not buttons[index].value:
+        buttons[index].value = True
 
 
 # ---------------------------------------------------------------------------
-# Utilitas
+# Menu utama
 # ---------------------------------------------------------------------------
 
-def ensure_dir(path: str) -> None:
-    os.makedirs(path, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+class HomeScreen(Screen):
+    BINDINGS = [Binding("q", "quit_app", "Keluar")]
+
+    def compose(self) -> ComposeResult:
+        yield _topbar("makanan sehat war · form.undip.ac.id")
+        with Vertical(id="home"):
+            yield OptionList(
+                Option(Text.assemble(("1", f"bold {ACCENT}"), ("  Single account      ", TEXT),
+                                     ("satu akun", DIM)), id="single"),
+                Option(Text.assemble(("2", f"bold {ACCENT}"), ("  Batch / banyak akun", TEXT),
+                                     ("  N akun sekaligus", DIM)), id="batch"),
+                Option(Text.assemble(("3", f"bold {DIM}"), ("  Keluar", "#94a3b8")), id="quit"),
+                id="menu",
+                compact=True,
+            )
+            yield Static("↑↓ pilih · enter buka · q keluar", classes="hint")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#menu", OptionList).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        oid = event.option.id
+        if oid == "single":
+            self.app.push_screen(CredentialsScreen(mode="single"))
+        elif oid == "batch":
+            self.app.push_screen(BatchScreen())
+        elif oid == "quit":
+            self.app.exit()
+
+    def action_quit_app(self) -> None:
+        self.app.exit()
 
 
-def option_key(o: Option) -> tuple[str, str]:
-    """Identitas stabil opsi antar-render (nilai `tanggal` opaque berubah tiap render)."""
-    norm = lambda s: re.sub(r"\s+", " ", s or "").strip().lower()
-    return norm(o.date), norm(o.loc)
+# ---------------------------------------------------------------------------
+# Kredensial (single / tambah akun batch)
+# ---------------------------------------------------------------------------
+
+class CredentialsScreen(Screen):
+    BINDINGS = [Binding("escape", "back", "Kembali")]
+
+    def __init__(self, mode: str = "single", existing_aliases: tuple[str, ...] | list[str] = (),
+                 on_saved=None):
+        super().__init__()
+        self.mode = mode
+        self.existing_aliases = set(existing_aliases)
+        self.on_saved = on_saved
+
+    def compose(self) -> ComposeResult:
+        title = ("single account · kredensial SSO" if self.mode == "single"
+                 else "batch · tambah akun")
+        yield _topbar(title)
+        with VerticalScroll(id="form-scroll"):
+            with Vertical(id="form"):
+                with Horizontal(classes="field"):
+                    yield Static("Alias", classes="field-label")
+                    yield Input(placeholder="kosong = dari email", id="in-alias", compact=True)
+                with Horizontal(classes="field"):
+                    yield Static("Email SSO", classes="field-label")
+                    yield Input(placeholder="nama@students.undip.ac.id", id="in-email", compact=True)
+                with Horizontal(classes="field"):
+                    yield Static("Password", classes="field-label")
+                    yield Input(placeholder="tidak ditampilkan/dicatat", password=True,
+                                id="in-pass", compact=True)
+                with Horizontal(classes="field"):
+                    yield Static("Lokasi", classes="field-label")
+                    yield RadioSet(
+                        RadioButton("1 · Pendopo FSM"),
+                        RadioButton("2 · Student Center"),
+                        RadioButton("3 · Imam Bardjo", value=True),
+                        RadioButton("4 · SA-MWA"),
+                        id="form-loc",
+                        compact=True,
+                    )
+                with Horizontal(classes="field"):
+                    yield Static("Fallback", classes="field-label")
+                    yield Input(placeholder="opsional, mis. 2,4 (urutan prioritas bila lokasi utama penuh)",
+                                id="in-fallback", compact=True)
+                with Horizontal(classes="field"):
+                    yield Static("Chat ID", classes="field-label")
+                    yield Input(placeholder="opsional — QR otomatis dikirim ke Telegram chat ini",
+                                id="in-chat", compact=True)
+                yield Static("", id="form-error")
+                with Horizontal(classes="btn-row"):
+                    yield Button("Simpan & Lanjut" if self.mode == "single" else "Simpan Akun",
+                                 id="btn-save", variant="primary")
+                    yield Button("Batal", id="btn-cancel")
+        yield Footer()
+
+    def _error(self, msg: str) -> None:
+        self.query_one("#form-error", Static).update(Text(f"✖ {msg}", style=ERR))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "btn-cancel":
+            self.app.pop_screen()
+            return
+        if bid != "btn-save":
+            return
+        alias_raw = self.query_one("#in-alias", Input).value
+        email = self.query_one("#in-email", Input).value.strip()
+        password = self.query_one("#in-pass", Input).value
+        fallback = A.parse_fallback(self.query_one("#in-fallback", Input).value)
+        chat_id = self.query_one("#in-chat", Input).value.strip()
+        loc_set = self.query_one("#form-loc", RadioSet)
+        idx = loc_set.pressed_index
+        lokasi = idx + 1 if 0 <= idx <= 3 else 3
+
+        if not email or "@" not in email:
+            self._error("Email SSO tidak valid.")
+            return
+        if not password:
+            self._error("Password wajib diisi.")
+            return
+        alias = A.normalize_alias(alias_raw, email)
+        if not A.ALIAS_RE.match(alias):
+            self._error("Alias tidak valid (huruf kecil/angka/_/- maks 24).")
+            return
+        if self.mode == "batch" and alias in self.existing_aliases:
+            self._error(f"Alias '{alias}' sudah ada di daftar.")
+            return
+        acc = A.Account(
+            alias=alias, email=email, password=password, lokasi=lokasi,
+            chat_id=chat_id, fallback=fallback,
+        )
+        if self.mode == "single":
+            try:
+                existing = A.load_accounts(getattr(self.app, "accounts_file", "") or None)
+            except ValueError:
+                existing = []
+            try:
+                A.save_accounts(A.add_or_update(existing, acc))
+            except OSError as exc:
+                self._error(f"gagal menyimpan akun: {exc}")
+                return
+            self.app.push_screen(DashboardScreen([acc]))
+        else:
+            if self.on_saved is not None:
+                self.on_saved(acc)
+            self.app.pop_screen()
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
 
 
-def short_date(d: str) -> str:
-    m = re.match(r"^(\w+),\s*(\d+)\s+(\w+)\s+(\d{4})$", (d or "").strip())
-    if m:
-        return f"{m.group(1)[:3]} {m.group(2)} {m.group(3)[:3]} {m.group(4)}"
-    return d or "?"
+# ---------------------------------------------------------------------------
+# Batch: daftar akun
+# ---------------------------------------------------------------------------
+
+class BatchScreen(Screen):
+    BINDINGS = [Binding("escape", "back", "Kembali")]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.accounts: list[A.Account] = []
+        self.accounts_path: str = ""
+        self._row_keys: dict[str, Any] = {}
+        self._col_keys: dict[str, Any] = {}
+        self._table_ready = False
+
+    def compose(self) -> ComposeResult:
+        yield _topbar("batch · daftar akun")
+        with Vertical(id="batch-body"):
+            yield DataTable(id="accounts-table", cursor_type="row")
+            with Horizontal(classes="field", id="batch-loc-row"):
+                yield Static("Lokasi", classes="field-label")
+                yield RadioSet(
+                    RadioButton("1 · Pendopo FSM"),
+                    RadioButton("2 · Student Center"),
+                    RadioButton("3 · Imam Bardjo", value=True),
+                    RadioButton("4 · SA-MWA"),
+                    id="batch-loc",
+                    compact=True,
+                )
+            yield Static("", id="batch-error")
+            with Horizontal(id="json-row"):
+                yield Static("JSON", classes="field-label")
+                yield Input(placeholder="path JSON akun (default $STATE/accounts.json)",
+                            id="json-path", compact=True)
+                yield Button("Muat", id="btn-load-json")
+            with Horizontal(classes="btn-row"):
+                yield Button("+ Tambah", id="btn-add", variant="primary")
+                yield Button("Hapus", id="btn-remove", variant="error")
+                yield Button("▶ Mulai War", id="btn-start-batch", variant="success")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#accounts-table", DataTable)
+        for label, key in (("Alias", "alias"), ("Email", "email"),
+                           ("Lokasi", "lokasi"), ("Telegram", "chat")):
+            self._col_keys[key] = table.add_column(label, key=key)
+        self._table_ready = True
+        accounts_file = getattr(self.app, "accounts_file", "") or ""
+        self.accounts_path = accounts_file or str(A.accounts_file())
+        self.query_one("#json-path", Input).value = str(A.accounts_file())
+        try:
+            self.accounts = A.load_accounts(accounts_file or None)
+        except ValueError as exc:
+            self._show_error(str(exc))
+            self.accounts = []
+        self._reload_rows()
+        table.focus()
+
+    def _show_error(self, msg: str) -> None:
+        self.query_one("#batch-error", Static).update(
+            Text(f"✖ {msg}", style=ERR) if msg else Text(""))
+
+    def _reload_rows(self) -> None:
+        if not self._table_ready:
+            return
+        table = self.query_one("#accounts-table", DataTable)
+        table.clear()
+        self._row_keys = {}
+        for acc in self.accounts:
+            rk = table.add_row(
+                Text(acc.alias, style=ALIAS), acc.email, A.lokasi_label(acc.lokasi),
+                acc.chat_id or "-", key=acc.alias,
+            )
+            self._row_keys[acc.alias] = rk
+        if self.accounts:
+            table.move_cursor(row=0)
+        self._sync_radio_to_selected()
+
+    def _selected_alias(self) -> str | None:
+        table = self.query_one("#accounts-table", DataTable)
+        if not self.accounts or table.row_count == 0:
+            return None
+        try:
+            coord = table.cursor_coordinate
+            cell_key = table.coordinate_to_cell_key(coord)
+            alias = cell_key.row_key.value
+            if alias in {a.alias for a in self.accounts}:
+                return str(alias)
+        except Exception:
+            pass
+        return self.accounts[0].alias
+
+    def _selected_account(self) -> A.Account | None:
+        alias = self._selected_alias()
+        for a in self.accounts:
+            if a.alias == alias:
+                return a
+        return None
+
+    def _sync_radio_to_selected(self) -> None:
+        acc = self._selected_account()
+        if acc is None:
+            return
+        try:
+            select_radio(self.query_one("#batch-loc", RadioSet), acc.lokasi - 1)
+        except Exception:
+            pass
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        alias = event.row_key.value if event.row_key is not None else None
+        for acc in self.accounts:
+            if acc.alias == alias:
+                try:
+                    select_radio(self.query_one("#batch-loc", RadioSet), acc.lokasi - 1)
+                except Exception:
+                    pass
+                break
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if event.radio_set.id != "batch-loc":
+            return
+        acc = self._selected_account()
+        if acc is None:
+            return
+        idx = event.radio_set.pressed_index
+        if not (0 <= idx <= 3):
+            return
+        new_loc = idx + 1
+        if acc.lokasi == new_loc:
+            return
+        acc.lokasi = new_loc
+        try:
+            A.save_accounts(self.accounts, self.accounts_path)
+        except OSError as exc:
+            self._show_error(f"gagal simpan: {exc}")
+            return
+        table = self.query_one("#accounts-table", DataTable)
+        if acc.alias in self._row_keys:
+            table.update_cell(self._row_keys[acc.alias], self._col_keys["lokasi"],
+                              A.lokasi_label(new_loc))
+
+    def _on_added(self, acc: A.Account) -> None:
+        self.accounts = A.add_or_update(self.accounts, acc)
+        try:
+            A.save_accounts(self.accounts, self.accounts_path)
+        except OSError as exc:
+            self._show_error(f"gagal simpan: {exc}")
+            return
+        self._reload_rows()
+        self.app.notify(f"Akun '{acc.alias}' ditambahkan ({A.lokasi_label(acc.lokasi)})",
+                        severity="information")
+
+    def _remove_selected(self) -> None:
+        acc = self._selected_account()
+        if acc is None:
+            self.app.notify("Pilih akun di tabel dulu.", severity="warning")
+            return
+        self.accounts = [a for a in self.accounts if a.alias != acc.alias]
+        try:
+            A.save_accounts(self.accounts, self.accounts_path)
+        except OSError as exc:
+            self._show_error(f"gagal simpan: {exc}")
+            return
+        self._reload_rows()
+        self.app.notify(f"Akun '{acc.alias}' dihapus.")
+
+    def _load_json(self) -> None:
+        raw_path = self.query_one("#json-path", Input).value.strip()
+        path = raw_path or str(A.accounts_file())
+        try:
+            loaded = A.load_accounts(path)
+        except ValueError as exc:
+            self._show_error(str(exc))
+            self.app.notify("Gagal memuat JSON akun.", severity="error")
+            return
+        if not loaded:
+            self._show_error("File akun kosong / tidak berisi akun.")
+            return
+        self.accounts = loaded
+        self.accounts_path = path
+        try:
+            A.save_accounts(self.accounts, self.accounts_path)
+        except OSError as exc:
+            self._show_error(f"gagal simpan: {exc}")
+            return
+        self._show_error("")
+        self._reload_rows()
+        self.app.notify(f"{len(loaded)} akun dimuat dari {Path(path).name}",
+                        severity="information")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "btn-add":
+            self.app.push_screen(CredentialsScreen(
+                mode="batch",
+                existing_aliases=[a.alias for a in self.accounts],
+                on_saved=self._on_added,
+            ))
+        elif bid == "btn-remove":
+            self._remove_selected()
+        elif bid == "btn-load-json":
+            self._load_json()
+        elif bid == "btn-start-batch":
+            if not self.accounts:
+                self.app.notify("Belum ada akun. Tambah manual atau muat JSON.",
+                                severity="warning")
+                return
+            try:
+                A.save_accounts(self.accounts, self.accounts_path)
+            except OSError as exc:
+                self._show_error(f"gagal simpan: {exc}")
+                return
+            self.app.push_screen(DashboardScreen(self.accounts))
+        elif bid == "btn-back-batch":
+            self.app.pop_screen()
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
 
 
-def login_quiet(args: argparse.Namespace) -> tuple[bool, list[str]]:
-    """Jalankan do_login (form_cookie.js) tanpa mencetak ke stdout (aman di dalam curses)."""
-    buf = io.StringIO()
-    ok = True
-    try:
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            do_login(args)
-    except WarError as exc:
-        ok = False
-        buf.write(f"\nGAGAL: {exc}\n")
-    lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]
-    return ok, lines[-3:]
+# ---------------------------------------------------------------------------
+# Dashboard / war
+# ---------------------------------------------------------------------------
+
+STATE_COLUMNS = (
+    ("sesi", "Sesi"),
+    ("token", "Token"),
+    ("captcha", "Captcha"),
+    ("status", "Status"),
+    ("tiket", "Tiket"),
+    ("qr", "QR"),
+)
+
+
+class DashboardScreen(Screen):
+    BINDINGS = [
+        Binding("s", "start_war", "Mulai"),
+        Binding("r", "check_sessions", "Cek sesi"),
+        Binding("l", "relogin_selected", "Login ulang"),
+        Binding("q", "show_qr", "QR"),
+        Binding("v", "refresh_riwayat", "Riwayat"),
+        Binding("t", "send_telegram", "Telegram"),
+        Binding("escape", "back", "Kembali"),
+    ]
+
+    def __init__(self, accounts: list[A.Account]):
+        super().__init__()
+        self.accounts = list(accounts)
+        self.by_alias = {a.alias: a for a in self.accounts}
+        self.tickets_full: dict[str, QR.TicketInfo] = {}
+        self.state: dict[str, dict[str, str]] = {
+            a.alias: {
+                "alias": a.alias, "lokasi": A.lokasi_label(a.lokasi),
+                "sesi": "…", "token": "-", "captcha": "-", "status": "menunggu",
+                "tiket": "-", "qr": "-",
+            } for a in self.accounts
+        }
+        self._queue: "queue.Queue[tuple[str, str | None, dict[str, Any]]]" = queue.Queue()
+        self._monitor_stop = threading.Event()
+        self._session_lock = threading.Lock()
+        self._initial_check_done = threading.Event()
+        self.engine: WarEngine | None = None
+        self.war_running = False
+        self.monitor_paused = False
+        self._row_keys: dict[str, Any] = {}
+        self._col_keys: dict[str, Any] = {}
+        self.tickets_meta: dict[str, dict[str, str]] = {}
+
+    # -- compose ----------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dash-root"):
+            yield _topbar(f"makanan sehat war · {len(self.accounts)} akun")
+            with Horizontal(id="info-row"):
+                yield Static("", id="countdown")
+                yield Static("", id="summary-box")
+            yield DataTable(id="status-table", cursor_type="row")
+            with Horizontal(id="controls"):
+                yield Button("▶ MULAI WAR", id="btn-start", variant="primary")
+            with Horizontal(id="loading-row"):
+                yield LoadingIndicator(id="loading-ind")
+                yield Static("", id="loading-text")
+            yield Static("", id="last-err")
+            yield RichLog(id="log-pane", max_lines=500, markup=False, highlight=False, wrap=True)
+        yield Footer()
+
+    # -- mount / timers ---------------------------------------------------
+    def on_mount(self) -> None:
+        self.target_hhmm = getattr(self.app, "target_hhmm", "10:00")
+        self.telegram_enabled = bool(getattr(self.app, "telegram_enabled", True))
+        self.auto_relogin = bool(getattr(self.app, "auto_relogin", True))
+        self.monitor_interval = float(getattr(self.app, "monitor_interval", 60.0))
+        self.no_monitor = bool(getattr(self.app, "no_monitor", False))
+        self.target = next_war_target(hhmm=self.target_hhmm)
+
+        self.table = self.query_one("#status-table", DataTable)
+        self.log_pane = self.query_one("#log-pane", RichLog)
+        self.cd_static = self.query_one("#countdown", Static)
+        self.summary_static = self.query_one("#summary-box", Static)
+        self.last_err = self.query_one("#last-err", Static)
+        self.loading_row = self.query_one("#loading-row", Horizontal)
+        self.loading_text = self.query_one("#loading-text", Static)
+        self.btn_start = self.query_one("#btn-start", Button)
+
+        for label, key, width in (("Alias", "alias", 7), ("Lokasi", "lokasi", 15),
+                                  ("Sesi", "sesi", 6), ("Token", "token", 5),
+                                  ("Captcha", "captcha", 7), ("Status", "status", 8),
+                                  ("Tiket", "tiket", 32), ("QR", "qr", 2)):
+            self._col_keys[key] = self.table.add_column(label, key=key, width=width)
+        for acc in self.accounts:
+            st = self.state[acc.alias]
+            rk = self.table.add_row(
+                Text(acc.alias, style=ALIAS), st["lokasi"], _cell(st["sesi"]),
+                _cell(st["token"]), _cell(st["captcha"]), _cell(st["status"]),
+                _cell(st["tiket"]), _cell(st["qr"]), key=acc.alias,
+            )
+            self._row_keys[acc.alias] = rk
+        self.table.focus()
+
+        self.table.loading = True
+        self.loading_row.display = True
+        self.loading_text.update("Memeriksa sesi semua akun ...")
+        self._append_log(None, {"level": "INFO", "ts": time.time(),
+                                "msg": f"dashboard siap · {len(self.accounts)} akun · "
+                                       f"target {self.target.strftime('%H:%M:%S')} WIB"})
+        self._update_summary()
+        self._update_countdown()
+
+        self.set_interval(0.08, self._drain)
+        self.set_interval(0.25, self._update_countdown)
+        threading.Thread(target=self._monitor_thread, daemon=True, name="session-monitor").start()
+
+    def on_unmount(self) -> None:
+        self._monitor_stop.set()
+
+    # -- queue / events ---------------------------------------------------
+    def _push(self, kind: str, alias: str | None, data: dict[str, Any]) -> None:
+        self._queue.put((kind, alias, data))
+
+    def _engine_emit(self, kind: str, alias: str | None, data: dict[str, Any]) -> None:
+        self._push(kind, alias, data)
+
+    def _drain(self) -> None:
+        for _ in range(300):
+            try:
+                kind, alias, data = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self._append_log(alias, data)
+            elif kind == "state":
+                self._apply_state(alias, data)
+            elif kind == "ticket":
+                if alias:
+                    self.tickets_meta[alias] = dict(data.get("ticket") or {})
+            elif kind == "ui":
+                self._apply_ui(data)
+            elif kind == "notify":
+                self.app.notify(data.get("msg", ""),
+                                severity=data.get("severity", "information"),
+                                timeout=data.get("timeout", 6))
+            elif kind == "bell":
+                try:
+                    self.app.bell()
+                except Exception:
+                    pass
+            elif kind == "done":
+                self._on_done(data)
+
+    def _log_file_path(self) -> Path:
+        return state_dir(create=True) / "results" / f"tui_{now_wib().strftime('%Y%m%d')}.log"
+
+    def _persist_log(self, ts: str, alias: str | None, level: str, msg: str) -> None:
+        try:
+            path = self._log_file_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(f"[{ts}] [{(alias or '-'):<10}] {level:<4} {msg}\n")
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def _append_log(self, alias: str | None, data: dict[str, Any]) -> None:
+        ts = _fmt_clock(float(data.get("ts", time.time())))
+        level = str(data.get("level", "INFO")).upper()
+        icon, color = LEVEL_ICON.get(level, ("›", INFO))
+        raw_msg = str(data.get("msg", ""))
+        line = Text()
+        line.append(f"{ts} ", style="#475569")
+        if alias:
+            line.append(f"{str(alias):<10} ", style=f"bold {ALIAS}")
+        line.append(f"{icon} {level:<4} ", style=color)
+        line.append(raw_msg, style=TEXT if level != "ERR" else ERR)
+        self.log_pane.write(line)
+        self._persist_log(ts, alias, level, raw_msg)
+        if level == "ERR":
+            shown = raw_msg if len(raw_msg) <= 110 else raw_msg[:107] + "..."
+            prefix = f"{alias}: " if alias else ""
+            self.last_err.update(Text(f"✖ {prefix}{shown}", style=ERR))
+
+    def _set_cells(self, alias: str, mapping: dict[str, str]) -> None:
+        for key, value in mapping.items():
+            if key in self._col_keys and alias in self._row_keys:
+                try:
+                    self.table.update_cell(self._row_keys[alias], self._col_keys[key],
+                                           _cell(str(value)))
+                except Exception:
+                    pass
+
+    def _apply_state(self, alias: str | None, data: dict[str, Any]) -> None:
+        if not alias or alias not in self.state:
+            return
+        self.state[alias].update({k: str(v) for k, v in data.items() if v is not None})
+        mapping = {}
+        for key, _label in STATE_COLUMNS:
+            if key in data and data[key] is not None:
+                mapping[key] = str(data[key])
+        if mapping:
+            self._set_cells(alias, mapping)
+        self._update_summary()
+
+    def _apply_ui(self, data: dict[str, Any]) -> None:
+        action = data.get("action")
+        if action == "loading":
+            on = bool(data.get("on"))
+            self.loading_row.display = on
+            if data.get("text"):
+                self.loading_text.update(str(data["text"]))
+        elif action == "loading_text":
+            self.loading_text.update(str(data.get("text", "")))
+        elif action == "table_loading":
+            self.table.loading = bool(data.get("on"))
+        elif action == "engine_error":
+            self._append_log(None, {"level": "ERR", "ts": time.time(),
+                                    "msg": f"engine error: {data.get('msg', '')}"})
+
+    def _update_summary(self) -> None:
+        vals = list(self.state.values())
+        n = len(vals)
+        sesi_ok = sum(1 for v in vals if str(v.get("sesi", "")).startswith("OK"))
+        token_ok = sum(1 for v in vals if v.get("token") == "OK")
+        captcha_ok = sum(1 for v in vals if str(v.get("captcha", "")).startswith("VALID"))
+        sukses = sum(1 for v in vals
+                     if v.get("status") in ("QR OK", "SUKSES", "SUKSES (QR tunda)"))
+        self.summary_static.update(
+            f"sesi {sesi_ok}/{n} · token {token_ok}/{n} · captcha {captcha_ok}/{n} · "
+            f"tiket {sukses}/{n}")
+
+    def _update_countdown(self) -> None:
+        if self.war_running:
+            return
+        rem = (self.target - now_wib()).total_seconds()
+        if rem > 0:
+            h = int(rem // 3600)
+            m = int((rem % 3600) // 60)
+            s = int(rem % 60)
+            left = f"{h}j {m:02d}m {s:02d}d" if h else f"{m:02d}m {s:02d}d"
+            text = f"target {self.target.strftime('%H:%M:%S')} WIB · mulai dalam {left}"
+        elif rem > -3600:
+            text = f"target {self.target.strftime('%H:%M:%S')} WIB · jendela berjalan"
+        else:
+            text = f"target {self.target.strftime('%H:%M:%S')} WIB · lewat (tekan Mulai untuk jadwal baru)"
+        self.cd_static.update(text)
+
+    # -- session monitor --------------------------------------------------
+    def _monitor_thread(self) -> None:
+        self._session_check_worker(relogin=True, initial=True)
+        if self.no_monitor:
+            return
+        while not self._monitor_stop.wait(self.monitor_interval):
+            if self.war_running or self.monitor_paused:
+                continue
+            self._session_check_worker(relogin=True, initial=False)
+
+    def _session_check_worker(self, relogin: bool = True, initial: bool = False) -> None:
+        if not self._session_lock.acquire(blocking=False):
+            return
+        try:
+            if initial:
+                self._push("ui", None, {"action": "table_loading", "on": True})
+            for acc in self.accounts:
+                if self.war_running or self._monitor_stop.is_set():
+                    break
+                self._push("state", acc.alias, {"sesi": "CEK…"})
+                status, detail = S.check_account(acc.alias)
+                if status == "ok":
+                    age = S.session_age_label(acc.alias)
+                    self._push("state", acc.alias, {"sesi": f"OK {age}".strip()})
+                elif status == "expired":
+                    self._push("log", acc.alias, {
+                        "level": "WARN", "ts": time.time(),
+                        "msg": "sesi habis / cookie tidak valid",
+                    })
+                    if relogin and self.auto_relogin:
+                        self._push("bell", None, {})
+                        self._push("state", acc.alias, {"sesi": "LOGIN…"})
+                        ok, msg = S.relogin_account(acc.alias, acc, timeout=240.0)
+                        if ok:
+                            age = S.session_age_label(acc.alias)
+                            self._push("state", acc.alias, {"sesi": f"OK {age}".strip()})
+                            self._push("log", acc.alias, {
+                                "level": "OK", "ts": time.time(),
+                                "msg": f"login ulang OK: {msg}",
+                            })
+                        else:
+                            self._push("state", acc.alias, {"sesi": "HABIS"})
+                            self._push("log", acc.alias, {
+                                "level": "ERR", "ts": time.time(),
+                                "msg": f"login ulang gagal: {msg}",
+                            })
+                            self._push("notify", None, {
+                                "msg": f"Sesi '{acc.alias}' habis — login ulang gagal",
+                                "severity": "error", "timeout": 8,
+                            })
+                    else:
+                        self._push("bell", None, {})
+                        self._push("state", acc.alias, {"sesi": "HABIS"})
+                else:
+                    self._push("state", acc.alias, {"sesi": "WARN"})
+                    self._push("log", acc.alias, {
+                        "level": "WARN", "ts": time.time(),
+                        "msg": f"cek sesi error: {detail}",
+                    })
+        finally:
+            self._push("ui", None, {"action": "loading", "on": False})
+            if initial:
+                self._push("ui", None, {"action": "table_loading", "on": False})
+                self._initial_check_done.set()
+            self._session_lock.release()
+
+    def _relogin_worker(self, alias: str) -> None:
+        acc = self.by_alias.get(alias)
+        if acc is None:
+            return
+        if not self._session_lock.acquire(blocking=False):
+            self._push("notify", None, {"msg": "Cek sesi lain sedang berjalan, coba lagi.",
+                                        "severity": "warning"})
+            return
+        try:
+            self._push("ui", None, {"action": "loading", "on": True,
+                                    "text": f"Login ulang '{alias}' ..."})
+            self._push("state", alias, {"sesi": "LOGIN…"})
+            self._push("log", alias, {"level": "INFO", "ts": time.time(),
+                                      "msg": "login ulang manual ..."})
+            ok, msg = S.relogin_account(alias, acc, timeout=240.0)
+            if ok:
+                age = S.session_age_label(alias)
+                self._push("state", alias, {"sesi": f"OK {age}".strip()})
+                self._push("log", alias, {"level": "OK", "ts": time.time(),
+                                          "msg": f"login ulang OK: {msg}"})
+            else:
+                self._push("state", alias, {"sesi": "HABIS"})
+                self._push("log", alias, {"level": "ERR", "ts": time.time(),
+                                          "msg": f"login ulang gagal: {msg}"})
+        finally:
+            self._push("ui", None, {"action": "loading", "on": False})
+            self._session_lock.release()
+
+    # -- war --------------------------------------------------------------
+    def _selected_alias(self) -> str | None:
+        try:
+            cell_key = self.table.coordinate_to_cell_key(self.table.cursor_coordinate)
+            alias = cell_key.row_key.value
+            if alias in self.state:
+                return str(alias)
+        except Exception:
+            pass
+        return self.accounts[0].alias if self.accounts else None
+
+    def _start_war(self) -> None:
+        if self.war_running:
+            self.app.notify("War sedang berjalan.", severity="warning")
+            return
+        if self._session_lock.locked():
+            self.app.notify("Cek sesi masih berjalan, tunggu sebentar.", severity="warning")
+            return
+        self.target = next_war_target(hhmm=self.target_hhmm)
+        cfg = WarConfig(target=self.target, telegram=self.telegram_enabled)
+        self.engine = WarEngine(self.accounts, cfg, emit=self._engine_emit)
+        self.war_running = True
+        self.monitor_paused = True
+        for acc in self.accounts:
+            self.state[acc.alias].update({
+                "token": "-", "captcha": "-", "status": "menunggu", "tiket": "-", "qr": "-",
+            })
+            self._set_cells(acc.alias, {
+                "token": "-", "captcha": "-", "status": "menunggu", "tiket": "-", "qr": "-",
+            })
+        self.btn_start.disabled = True
+        self.loading_row.display = True
+        self.last_err.update("")
+        self.cd_static.update(f"target {self.target.strftime('%H:%M:%S')} WIB · war berjalan")
+        self.loading_text.update(f"War berjalan — target {self.target.strftime('%H:%M:%S')} WIB ...")
+        self._append_log(None, {
+            "level": "INFO", "ts": time.time(),
+            "msg": f"war dimulai: target {self.target.strftime('%d %b %Y %H:%M:%S')} WIB · "
+                   f"{len(self.accounts)} akun",
+        })
+        self._update_summary()
+        threading.Thread(target=self._engine_run_thread, daemon=True, name="war-engine").start()
+
+    def _engine_run_thread(self) -> None:
+        try:
+            assert self.engine is not None
+            self.engine.run()
+        except Exception as exc:  # noqa: BLE001
+            self._push("ui", None, {"action": "engine_error", "msg": str(exc)[:160]})
+            summary = self.engine.summary() if self.engine else {}
+            self._push("done", None, {"summary": summary, "result_path": ""})
+
+    def _on_done(self, data: dict[str, Any]) -> None:
+        self.war_running = False
+        self.monitor_paused = False
+        self.btn_start.disabled = False
+        self.loading_row.display = False
+        s = data.get("summary") or {}
+        sukses = int(s.get("sukses", 0))
+        total = int(s.get("total", 0))
+        self._append_log(None, {
+            "level": "OK" if sukses else "WARN", "ts": time.time(),
+            "msg": f"war selesai: sukses {sukses}/{total} · QR {s.get('qr_ok', 0)} · "
+                   f"hasil {data.get('result_path') or '-'}",
+        })
+        self._update_summary()
+        self._update_countdown()
+        try:
+            self.app.bell()
+        except Exception:
+            pass
+        self.app.notify(
+            f"War selesai: {sukses}/{total} tiket · QR {s.get('qr_ok', 0)}",
+            severity="information" if sukses else "warning", timeout=8,
+        )
+
+    # -- actions ----------------------------------------------------------
+    def action_start_war(self) -> None:
+        self._start_war()
+
+    def action_check_sessions(self) -> None:
+        if self.war_running:
+            self.app.notify("War sedang berjalan.", severity="warning")
+            return
+        self.loading_row.display = True
+        self.loading_text.update("Memeriksa sesi semua akun ...")
+        threading.Thread(target=self._session_check_worker, kwargs={"relogin": True},
+                         daemon=True).start()
+
+    def action_relogin_selected(self) -> None:
+        if self.war_running:
+            self.app.notify("War sedang berjalan.", severity="warning")
+            return
+        alias = self._selected_alias()
+        if not alias:
+            return
+        threading.Thread(target=self._relogin_worker, args=(alias,), daemon=True).start()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "status-table":
+            self.action_show_qr()
+
+    def action_show_qr(self) -> None:
+        alias = self._selected_alias()
+        if not alias:
+            return
+        ticket = self.engine.ticket_for(alias) if self.engine else None
+        if ticket is None:
+            ticket = self.tickets_full.get(alias)
+        if ticket is None:
+            self.app.notify(f"QR untuk '{alias}' belum ada. Tekan v untuk cek riwayat.",
+                            severity="warning")
+            return
+        acc = self.by_alias.get(alias)
+        qr_path = self.state.get(alias, {}).get("qr_path", "") or ""
+        self.app.push_screen(QRModal(alias, ticket, qr_path, acc.chat_id if acc else ""))
+
+    def action_refresh_riwayat(self) -> None:
+        if self.war_running:
+            self.app.notify("War sedang berjalan.", severity="warning")
+            return
+        alias = self._selected_alias()
+        acc = self.by_alias.get(alias) if alias else None
+        if alias is None or acc is None:
+            return
+        threading.Thread(target=self._refresh_riwayat_worker, args=(alias, acc),
+                         daemon=True).start()
+
+    def _refresh_riwayat_worker(self, alias: str, acc: A.Account) -> None:
+        self._push("log", alias, {"level": "INFO", "ts": time.time(),
+                                  "msg": "cek riwayat terbaru ..."})
+        cookies = S.load_cookie_for(alias)
+        if not cookies:
+            self._push("log", alias, {"level": "ERR", "ts": time.time(),
+                                      "msg": "cookie sesi tidak ada; login ulang dulu"})
+            return
+        try:
+            html = W.FormClient(cookies).riwayat()
+        except W.WarError as exc:
+            self._push("log", alias, {"level": "ERR", "ts": time.time(),
+                                      "msg": f"gagal cek riwayat: {str(exc)[:120]}"})
+            return
+        ticket = QR.latest_ticket(html)
+        if ticket is None:
+            self._push("log", alias, {"level": "WARN", "ts": time.time(),
+                                      "msg": "belum ada tiket dengan QR di riwayat"})
+            self._push("notify", None, {"msg": f"Riwayat '{alias}': belum ada tiket ber-QR.",
+                                        "severity": "warning"})
+            return
+        try:
+            day = now_wib().strftime("%Y%m%d")
+            png_path = state_dir(create=True) / "tickets" / day / f"{alias}.png"
+            QR.save_qr_png(ticket.qr_data, png_path)
+        except Exception as exc:  # noqa: BLE001
+            self._push("log", alias, {"level": "WARN", "ts": time.time(),
+                                      "msg": f"gagal menyimpan QR: {str(exc)[:100]}"})
+            png_path = ""
+        self.tickets_full[alias] = ticket
+        if self.engine is not None:
+            self.engine._tickets[alias] = ticket
+        date_tail = ticket.date.split(",")[-1].strip() if "," in ticket.date else ticket.date
+        label = f"#{ticket.no} · {date_tail} · {ticket.location}"[:52]
+        self._push("state", alias, {
+            "tiket": label, "qr": "OK", "qr_path": str(png_path) if png_path else "",
+            "status": "QR OK", "error": "",
+        })
+        self._push("log", alias, {
+            "level": "OK", "ts": time.time(),
+            "msg": f"riwayat terbaru: TIKET #{ticket.no} {ticket.date} | {ticket.location}",
+        })
+        self._push("notify", None, {
+            "msg": f"Tiket '{alias}' #{ticket.no} siap (tekan q untuk QR).",
+            "severity": "information",
+        })
+
+    def action_send_telegram(self) -> None:
+        alias = self._selected_alias()
+        if not alias:
+            return
+        acc = self.by_alias.get(alias)
+        qr_path = self.state.get(alias, {}).get("qr_path", "")
+        if acc is None or not acc.chat_id:
+            self.app.notify(f"Akun '{alias}' belum punya chat_id Telegram.", severity="warning")
+            return
+        if not qr_path or not Path(qr_path).exists():
+            self.app.notify(f"QR untuk '{alias}' belum tersedia.", severity="warning")
+            return
+        ticket = self.engine.ticket_for(alias) if self.engine else None
+        caption = ""
+        if ticket is not None:
+            caption = f"Tiket Makanan Sehat #{ticket.no} · {ticket.date} · {ticket.location}"
+        threading.Thread(target=self._send_tg_worker, args=(alias, acc.chat_id, qr_path, caption),
+                         daemon=True).start()
+
+    def _send_tg_worker(self, alias: str, chat_id: str, qr_path: str, caption: str) -> None:
+        ok, msg = TG.send_photo(chat_id, qr_path, caption)
+        self._push("log", alias, {
+            "level": "OK" if ok else "WARN", "ts": time.time(),
+            "msg": "QR dikirim ke Telegram" if ok else f"kirim Telegram gagal: {msg}",
+        })
+        self._push("notify", None, {
+            "msg": f"Telegram '{alias}': {'terkirim' if ok else msg}",
+            "severity": "information" if ok else "error",
+        })
+
+    def action_back(self) -> None:
+        if self.war_running:
+            self.app.notify("War sedang berjalan; tunggu selesai.", severity="warning")
+            return
+        self.app.pop_screen()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-start":
+            self._start_war()
+
+
+# ---------------------------------------------------------------------------
+# Modal QR
+# ---------------------------------------------------------------------------
+
+class QRModal(ModalScreen):
+    BINDINGS = [
+        Binding("s", "save_png", "Simpan PNG"),
+        Binding("escape", "close", "Tutup"),
+    ]
+
+    def __init__(self, alias: str, ticket: QR.TicketInfo, qr_path: str, chat_id: str):
+        super().__init__()
+        self.alias = alias
+        self.ticket = ticket
+        self.qr_path = qr_path
+        self.chat_id = chat_id
+
+    def compose(self) -> ComposeResult:
+        t = self.ticket
+        with Vertical(id="qr-card"):
+            yield Static(Text.assemble(
+                ("TIKET ", f"bold {ACCENT}"), (self.alias, f"bold {TEXT}"),
+                ("  #", DIM), (str(t.no), f"bold {TEXT}")), id="qr-title")
+            with VerticalScroll(id="qr-scroll"):
+                yield Static(Text.from_markup(QR.qr_rich_markup(t.qr_data)), id="qr-art")
+            yield Static(Text(f"{t.date} · {t.location}\nPNG: {self.qr_path or '-'}"),
+                         id="qr-meta")
+            with Horizontal(id="qr-buttons"):
+                if self.chat_id:
+                    yield Button("Kirim Telegram", id="qr-tg", variant="primary")
+                yield Button("Simpan PNG", id="qr-save")
+                yield Button("Tutup", id="qr-close")
+
+    def _target_png(self) -> Path:
+        if self.qr_path:
+            return Path(self.qr_path)
+        day = now_wib().strftime("%Y%m%d")
+        return state_dir(create=True) / "tickets" / day / f"{self.alias}.png"
+
+    def action_save_png(self) -> None:
+        try:
+            path = QR.save_qr_png(self.ticket.qr_data, self._target_png())
+        except Exception as exc:  # noqa: BLE001
+            self.app.notify(f"Gagal simpan PNG: {str(exc)[:100]}", severity="error", timeout=6)
+            return
+        self.qr_path = str(path)
+        self.query_one("#qr-meta", Static).update(
+            Text(f"{self.ticket.date} · {self.ticket.location}\nPNG: {path}"))
+        self.app.notify(f"QR disimpan: {path}", severity="information", timeout=6)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "qr-close":
+            self.dismiss()
+        elif bid == "qr-save":
+            self.action_save_png()
+        elif bid == "qr-tg":
+            t = self.ticket
+            caption = f"Tiket Makanan Sehat #{t.no} · {t.date} · {t.location}"
+            ok, msg = TG.send_photo(self.chat_id, self.qr_path or "", caption)
+            self.app.notify("QR dikirim ke Telegram." if ok else f"Kirim Telegram gagal: {msg}",
+                            severity="information" if ok else "error", timeout=6)
+
+    def action_close(self) -> None:
+        self.dismiss()
 
 
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
 
-class App:
-    def __init__(self, args: argparse.Namespace, client: FormClient):
-        self.args = args
-        self.client = client
-        self.stdscr: Any = None
-        self.color = False
+class DipsmbgApp(App):
+    CSS = CSS
+    TITLE = "dipsmbg"
+    SUB_TITLE = "DHANXXII"
 
-        self.fields: dict[str, str] = {}
-        self.options: list[Option] = []
-        self.captcha_t: str = ""
-        self.riwayat_rows: int | None = None
-        self.fetch_ms: float = 0.0
-        self.last_fetch: float = 0.0
-        self.session_dead: bool = False
+    def __init__(self, args: argparse.Namespace):
+        super().__init__()
+        self.target_hhmm = args.target
+        self.telegram_enabled = not args.no_telegram
+        self.auto_relogin = not args.no_auto_relogin
+        self.no_monitor = args.no_monitor
+        self.monitor_interval = args.monitor_interval
+        self.accounts_file = args.accounts_file
 
-        self.cursor: int = 0
-        self.scroll: int = 0
-        self.logs: list[str] = []
-        self.auto_war: bool = bool(args.auto_war)
-        self.busy: bool = False
-        self.attempt_no: int = 0
-        self.last_toastr: list[str] = []
-        self.last_captcha: str = ""
-        self.last_static_token: str = ""  # token statis yang sudah dikirim ke /save
+    def on_mount(self) -> None:
+        self.push_screen(HomeScreen())
 
-    # -- logging --------------------------------------------------------
-    def log(self, msg: str) -> None:
-        stamp = time.strftime("%H:%M:%S")
-        self.logs.append(f"[{stamp}] {msg}")
-        if len(self.logs) > 200:
-            del self.logs[:-200]
 
-    def paint(self) -> None:
-        self.draw()
+# ---------------------------------------------------------------------------
+# Snapshot non-TUI
+# ---------------------------------------------------------------------------
 
-    # -- sesi -----------------------------------------------------------
-    def relogin(self) -> bool:
-        self.log("login SSO otomatis via form_cookie.js ...")
-        self.paint()
-        ok, tail = login_quiet(self.args)
-        for line in tail:
-            self.log("  " + line[:150])
-        if not ok:
-            self.session_dead = True
-            self.log("login gagal; sesi masih belum valid")
-            self.paint()
-            return False
-        cookies = load_cookies(self.args)
-        if not cookies or "form_app_session" not in cookies:
-            self.session_dead = True
-            self.log("login selesai tapi cookie form_app_session tidak ditemukan")
-            self.paint()
-            return False
-        self.client = FormClient(cookies)
-        self.session_dead = False
-        self.log(f"login selesai; cookie form OK ({len(cookies)} nama)")
-        self.paint()
-        return True
-
-    def on_session_expired(self, exc: Exception) -> None:
-        self.session_dead = True
-        self.log(f"SESI HABIS: {exc}")
-        self.paint()
-        if self.args.auto_login and self.relogin():
-            self.log("sesi baru siap; ulangi aksi terakhir (r / Enter)")
-        else:
-            self.log("tekan L untuk login ulang")
-        self.paint()
-
-    # -- fetch ----------------------------------------------------------
-    def refresh(self, initial: bool = False, allow_relogin: bool = True) -> bool:
-        prev_key = option_key(self.options[self.cursor]) if 0 <= self.cursor < len(self.options) else None
-        t0 = time.perf_counter()
+def snapshot(accounts_file: str | None = None) -> int:
+    try:
+        accounts = A.load_accounts(accounts_file or None)
+    except ValueError as exc:
+        print(f"ERR: {exc}")
+        return 2
+    if not accounts:
+        print(f"belum ada akun di {A.accounts_file()}")
+        return 2
+    target = next_war_target()
+    print(f"# snapshot {now_wib().strftime('%Y-%m-%d %H:%M:%S')} WIB | target {target.strftime('%H:%M:%S')} WIB")
+    rc = 0
+    for acc in accounts:
+        status, detail = S.check_account(acc.alias)
+        age = S.session_age_label(acc.alias) if status == "ok" else ""
+        extra = f" {age}" if age else ""
+        tail = f" ({detail})" if detail else ""
+        print(f"{acc.alias:<12} {A.lokasi_label(acc.lokasi):<18} sesi={status}{extra}{tail}")
+        if status != "ok":
+            rc = 1
+            continue
+        cookies = S.load_cookie_for(acc.alias)
         try:
-            html = self.client.get_page()
-        except SessionExpired as exc:
-            if allow_relogin and self.args.auto_login:
-                self.session_dead = True
-                self.log(f"sesi kedaluwarsa ({exc}); login ulang otomatis ...")
-                self.paint()
-                if self.relogin():
-                    return self.refresh(initial, allow_relogin=False)
-                return False
-            self.session_dead = True
-            self.log(f"SESI HABIS: {exc} (tekan L untuk login ulang)")
-            self.paint()
-            return False
-        except WarError as exc:
-            self.log(f"refresh error: {exc}")
-            self.paint()
-            return False
-
-        self.fetch_ms = (time.perf_counter() - t0) * 1000.0
-        self.last_fetch = time.time()
-        try:
-            fields, opts, cap_t = parse_page(html)
-        except WarError as exc:
-            self.log(f"parse error: {exc}")
-            self.paint()
-            return False
-        self.fields, self.options, self.captcha_t = fields, opts, cap_t
-        self.session_dead = False
-
-        if prev_key:
-            for i, o in enumerate(self.options):
-                if option_key(o) == prev_key:
-                    self.cursor = i
-                    break
-        self.clamp_cursor()
-        if initial:
-            en = self.enabled_count()
-            self.log(f"fetch {self.fetch_ms:.0f}ms: form OK | field {len(self.fields)} | "
-                     f"opsi {len(self.options)} | enabled {en}")
-            if self.refresh_riwayat():
-                self.log(f"riwayat: {self.riwayat_rows} baris")
-        return True
-
-    def refresh_riwayat(self) -> bool:
-        try:
-            html = self.client.riwayat()
-        except SessionExpired as exc:
-            self.session_dead = True
-            self.log(f"SESI HABIS saat cek riwayat: {exc}")
-            return False
-        except WarError as exc:
-            self.log(f"cek riwayat gagal: {exc}")
-            return False
-        self.riwayat_rows = count_riwayat_rows(html)
-        return True
-
-    # -- kursor ---------------------------------------------------------
-    def clamp_cursor(self) -> None:
-        if not self.options:
-            self.cursor = 0
-            self.scroll = 0
-            return
-        self.cursor = max(0, min(self.cursor, len(self.options) - 1))
-        self.scroll = max(0, min(self.scroll, max(0, len(self.options) - 1)))
-
-    def current_option(self) -> Option | None:
-        if 0 <= self.cursor < len(self.options):
-            return self.options[self.cursor]
-        return None
-
-    def enabled_count(self) -> int:
-        return sum(1 for o in self.options if not o.disabled)
-
-    def move(self, delta: int) -> None:
-        if not self.options:
-            return
-        self.cursor = max(0, min(len(self.options) - 1, self.cursor + delta))
-
-    def move_home(self) -> None:
-        self.cursor = 0
-        self.scroll = 0
-
-    def move_end(self) -> None:
-        self.cursor = max(0, len(self.options) - 1)
-
-    # -- token Turnstile ------------------------------------------------
-    def turnstile_desc(self) -> str:
-        a = self.args
-        if a.turnstile_token:
-            return "arg --turnstile-token (single-use)"
-        if a.turnstile_token_file:
-            p = Path(a.turnstile_token_file)
-            if not p.exists():
-                return f"file {p.name} (tidak ada)"
-            try:
-                n = len(p.read_text(encoding="utf-8").strip())
-            except OSError:
-                n = 0
-            if n == 0:
-                return f"file {p.name} (kosong)"
-            if self.last_static_token and self.last_static_token in p.read_text(encoding="utf-8", errors="replace"):
-                return f"file {p.name} (token lama sudah dipakai)"
-            return f"file {p.name} (isi {n} char)"
-        if a.turnstile_cmd:
-            return "cmd (dipanggil tiap percobaan)"
-        if a.turnstile_api:
-            return "2captcha TurnstileTaskProxyless"
-        return "manual (diminta saat submit)"
-
-    def acquire_token(self) -> tuple[bool, str, str]:
-        """Kembalikan (ok, token, sumber). ok=False berarti dibatalkan/gagal."""
-        a = self.args
-        if a.turnstile_token:
-            tok = a.turnstile_token.strip()
-            if tok and tok == self.last_static_token:
-                self.log("token --turnstile-token sudah pernah dipakai (single-use)")
-                return False, "", "arg"
-            return True, tok, "arg"
-        if a.turnstile_token_file:
-            p = Path(a.turnstile_token_file)
-            try:
-                tok = p.read_text(encoding="utf-8").strip()
-            except OSError as exc:
-                self.log(f"token file error: {exc}")
-                return False, "", "file"
-            if not tok:
-                self.log(f"token file kosong: {p}")
-                return False, "", "file"
-            if tok == self.last_static_token:
-                self.log("token di file sama dengan yang sudah dipakai (single-use); tunggu token baru")
-                return False, "", "file"
-            return True, tok, "file"
-        if a.turnstile_cmd:
-            try:
-                r = subprocess.run(a.turnstile_cmd, shell=True, capture_output=True, text=True,
-                                   timeout=a.turnstile_cmd_timeout)
-            except subprocess.TimeoutExpired:
-                self.log("turnstile-cmd timeout")
-                return False, "", "cmd"
-            except OSError as exc:
-                self.log(f"turnstile-cmd error: {exc}")
-                return False, "", "cmd"
-            if r.returncode != 0:
-                err = re.sub(r"\s+", " ", (r.stderr or "").strip())[:120]
-                self.log(f"turnstile-cmd exit {r.returncode}: {err}")
-                return False, "", "cmd"
-            for line in (r.stdout or "").splitlines():
-                if line.strip():
-                    return True, line.strip(), "cmd"
-            self.log("turnstile-cmd tidak mencetak token")
-            return False, "", "cmd"
-        if a.turnstile_api:
-            try:
-                tok = solve_turnstile_2captcha(a.turnstile_api_key or os.environ.get("TWO_CAPTCHA_KEY", ""))
-                return True, tok, "api"
-            except WarError as exc:
-                self.log(f"turnstile-api gagal: {exc}")
-                return False, "", "api"
-        self.log("sumber token Turnstile tidak diset; tempel manual (TTL ±300 dtk, sekali pakai)")
-        self.paint()
-        val = self.prompt("Tempel token Turnstile (kosongkan = tanpa token)", mask=True)
-        if val is None:
-            return False, "", "prompt"
-        tok = val.strip()
-        if tok and tok == self.last_static_token:
-            self.log("token itu sudah pernah dipakai (single-use); tempel token baru")
-            return False, "", "prompt"
-        if not tok:
-            self.log("catatan: tanpa token Turnstile -> /save akan ditolak ('Lengkapi captcha dengan baik.')")
-        return True, tok, "prompt"
-
-    # -- captcha helpers ------------------------------------------------
-    def open_captcha(self, path: str, force: bool = False) -> None:
-        if self.args.no_open and not force:
-            return
-        if not os.path.exists(path):
-            return
-        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-            opener = shutil.which("xdg-open")
-            if opener:
-                try:
-                    subprocess.Popen([opener, path], stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, start_new_session=True)
-                    return
-                except OSError:
-                    pass
-        if force:
-            self.log(f"buka manual: {path}")
-
-    def open_last_captcha(self) -> None:
-        if not self.last_captcha:
-            self.log("belum ada gambar captcha (diambil saat submit)")
-            self.paint()
-            return
-        if not os.path.exists(self.last_captcha):
-            self.log(f"file captcha tidak ada: {self.last_captcha}")
-            self.paint()
-            return
-        self.log(f"buka captcha: {self.last_captcha}")
-        self.open_captcha(self.last_captcha, force=True)
-        self.paint()
-
-    # -- aksi -----------------------------------------------------------
-    def toggle_auto_war(self) -> None:
-        if self.auto_war:
-            self.auto_war = False
-            self.log("auto-war OFF")
-            return
-        if self.session_dead:
-            self.log("sesi habis; tekan L untuk login ulang dulu")
-            return
-        self.auto_war = True
-        pref = " > ".join(self.args.lokasi) if self.args.lokasi else "enabled pertama"
-        self.log(f"auto-war ON (target: {pref}); menunggu opsi enabled ...")
-
-    def maybe_auto_war(self) -> bool:
-        if not self.auto_war or self.busy or self.session_dead:
-            return False
-        target = pick_option(self.options, self.args.lokasi)
-        if not target:
-            return False
-        self.auto_war = False
-        for i, o in enumerate(self.options):
-            if o is target:
-                self.cursor = i
-                break
-        self.log(f"auto-war: slot enabled -> {target.date} | {target.loc} (sisa {target.kuota})")
-        self.log("auto-war nonaktif setelah percobaan ini")
-        self.paint()
-        self.do_attempt(target, auto=True)
-        self.last_fetch = 0.0
-        self.paint()
-        return True
-
-    def manual_submit(self) -> None:
-        opt = self.current_option()
-        if not opt:
-            self.log("belum ada opsi (tekan r refresh)")
-            self.paint()
-            return
-        if self.session_dead:
-            self.log("sesi habis; tekan L untuk login ulang")
-            self.paint()
-            return
-        if self.busy:
-            return
-        kuota = "-" if opt.kuota is None else str(opt.kuota)
-        if opt.disabled:
-            why = "sudah lewat jadwal" if opt.expired else "disabled"
-            q = f"Opsi DISABLED ({why}). Tetap submit /save ke {opt.date} | {opt.loc} (sisa {kuota})?"
-        else:
-            q = f"Submit /save ke {opt.date} | {opt.loc} (sisa kuota {kuota})?"
-        if not self.confirm(q):
-            self.log("submit dibatalkan")
-            self.paint()
-            return
-        self.do_attempt(opt, auto=False)
-        self.last_fetch = 0.0
-        self.paint()
-
-    def do_attempt(self, opt: Option, auto: bool = False) -> bool:
-        if self.session_dead or self.busy:
-            return False
-        self.busy = True
-        try:
-            self.attempt_no += 1
-            attempt = self.attempt_no
-            self.log(f"percobaan {attempt}: {opt.date} | {opt.loc} (sisa kuota {opt.kuota})")
-            self.paint()
-
-            # 1) Token Turnstile dulu (TTL 300 dtk, single-use).
-            ok, token, source = self.acquire_token()
-            if not ok:
-                self.log("dibatalkan sebelum kirim")
-                self.paint()
-                return False
-            if token:
-                self.log(f"token Turnstile siap (sumber: {source}, {len(token)} char)")
-            self.paint()
-
-            # 2) Render ulang halaman: fields + tanggal opaque + captcha t dari render yang sama.
-            try:
-                html = self.client.get_page()
-            except SessionExpired as exc:
-                self.on_session_expired(exc)
-                return False
-            except WarError as exc:
-                self.log(f"render ulang gagal: {exc}")
-                self.paint()
-                return False
-            try:
-                fields, opts, cap_t = parse_page(html)
-            except WarError as exc:
-                self.log(f"parse halaman gagal: {exc}")
-                self.paint()
-                return False
-            self.fields, self.options, self.captcha_t = fields, opts, cap_t
-            self.session_dead = False
-            # Nilai `tanggal` berubah tiap render -> cocokkan opsi lewat (tanggal, lokasi).
-            match = next((o for o in opts if option_key(o) == option_key(opt)), None)
-            if not match:
-                self.log("opsi terpilih tidak ada di render terbaru; daftar di-refresh, pilih ulang")
-                self.last_fetch = 0.0
-                self.paint()
-                return False
-            for i, o in enumerate(opts):
-                if o is match:
-                    self.cursor = i
-                    break
-            if match.disabled and not auto:
-                if not self.confirm(f"Opsi jadi DISABLED ({match.date} | {match.loc}). Tetap kirim /save?"):
-                    self.log("dibatalkan (opsi disabled)")
-                    self.paint()
-                    return False
-            opt = match
-
-            # 3) Captcha kustom (flag sesi sekali pakai; tidak butuh Turnstile saat validate).
-            t_param = cap_t or str(int(time.time() * 1000))
-            try:
-                img = self.client.get_captcha(t_param)
-            except SessionExpired as exc:
-                self.on_session_expired(exc)
-                return False
-            except WarError as exc:
-                self.log(f"gagal ambil captcha: {exc}")
-                self.paint()
-                return False
-            path = os.path.join(self.args.out_dir, "captcha_terakhir.jpg")
-            try:
-                ensure_dir(self.args.out_dir)
-                with open(path, "wb") as f:
-                    f.write(img)
-                try:
-                    os.chmod(path, 0o600)
-                except OSError:
-                    pass
-                self.last_captcha = path
-            except OSError as exc:
-                self.log(f"gagal simpan captcha: {exc}")
-                self.paint()
-                return False
-            self.log(f"captcha disimpan: {path}")
-            self.open_captcha(path)
-            self.paint()
-
-            mode = self.args.captcha_mode
-            guess = ""
-            if mode in ("prompt", "ocr"):
-                try:
-                    guess = solve_captcha_ocr(img)
-                except WarError:
-                    guess = ""
-            code = ""
-            try:
-                if mode == "ocr":
-                    code = guess
-                    if not code:
-                        self.log("OCR tidak yakin; beralih ke input manual")
-                        mode = "prompt"
-                elif mode == "api":
-                    code = solve_captcha_api(self.args, img)
-                if mode == "prompt":
-                    val = self.prompt("Kode captcha", default=guess)
-                    if val is None:
-                        self.log("input captcha dibatalkan")
-                        self.paint()
-                        return False
-                    code = re.sub(r"\s+", "", val)
-            except WarError as exc:
-                self.log(f"captcha gagal di-solve: {exc}")
-                self.paint()
-                return False
-            if not code:
-                self.log("kode captcha kosong; tidak kirim")
-                self.paint()
-                return False
-            self.log(f"validasi captcha ({len(code)} char) ...")
-            self.paint()
-
-            try:
-                vr = self.client.validate_captcha(code)
-            except SessionExpired as exc:
-                self.on_session_expired(exc)
-                return False
-            except WarError as exc:
-                self.log(f"validate_captcha error: {exc}")
-                self.paint()
-                return False
-            if str(vr.get("status")) != "ok":
-                msg = str(vr.get("message") or vr)[:160]
-                self.log(f"captcha ditolak: {msg}")
-                self.paint()
-                return False
-            self.log("captcha valid; kirim /save ...")
-            self.paint()
-
-            # 4) POST /save multipart + cf-turnstile-response.
-            baseline = self.riwayat_rows
-            meta = {
-                "time_wib": now_wib(),
-                "source": "tui",
-                "attempt": attempt,
-                "option": f"{opt.date} | {opt.loc}",
-                "sisa_kuota": opt.kuota,
-                "status": None,
-                "final_path": "",
-                "toastr": [],
-                "turnstile_sent": bool(token),
-                "turnstile_source": source,
-                "captcha_mode": self.args.captcha_mode,
-                "riwayat_baseline": baseline,
-            }
-            try:
-                resp = self.client.save(fields, opt.value, token)
-            except SessionExpired as exc:
-                self.on_session_expired(exc)
-                return False
-            except WarError as exc:
-                self.log(f"/save error: {exc}")
-                self.paint()
-                return False
-            finally:
-                if token and source in ("arg", "file", "prompt"):
-                    self.last_static_token = token
-
-            msgs = extract_toastr(resp.text)
-            final_path = urlparse(resp.url).path
-            meta.update({"status": resp.status_code, "final_path": final_path, "toastr": msgs})
-            save_artifact(self.args, attempt, resp, meta)
-            self.last_toastr = msgs[:3]
-            self.log(f"/save -> HTTP {resp.status_code}, final={final_path}")
-            if msgs:
-                self.log("pesan server: " + " | ".join(msgs))
-            self.paint()
-
-            # 5) Verifikasi lewat riwayat.
-            if not self.refresh_riwayat():
-                self.log("verifikasi riwayat gagal dicek; cek manual dengan v")
-                self.paint()
-                return False
-            after = self.riwayat_rows
-            if after is not None and after > (baseline or 0):
-                self.log(f"SUKSES: riwayat {baseline} -> {after} baris")
-                self.paint()
-                return True
-            self.log(f"belum ada tiket baru (riwayat {after if after is not None else '?'} baris)")
-            self.paint()
-            return False
-        finally:
-            self.busy = False
-
-    # -- input ----------------------------------------------------------
-    def _timeout_ms(self) -> int:
-        return max(30, int(round(float(self.args.poll) * 1000)))
-
-    def prompt(self, label: str, default: str = "", mask: bool = False, maxlen: int = 4096) -> str | None:
-        """Line editor curses: Enter=selesai, Esc/Ctrl-C=batal, input panjang tidak wrap. None = batal."""
-        s = self.stdscr
-        if s is None:
-            return None
-        s.timeout(-1)
-        try:
-            curses.curs_set(1)
-        except curses.error:
-            pass
-        buf = ""
-
-        def render() -> None:
-            H, W = s.getmaxyx()
-            y = H - 1
-            hint = label + (f" [Enter={default}]" if default else "") + ": "
-            if mask:
-                shown = "*" * min(len(buf), 24)
-                if len(buf) > 24:
-                    shown += f"…({len(buf)})"
+            client = W.FormClient(cookies)
+            html = client.get_page()
+            _fields, opts, _t = W.parse_page(html)
+            opt = W.pick_option(opts, acc.prefs())
+            en = sum(1 for o in opts if not o.disabled)
+            if opt:
+                print(f"    target: {opt.date} | {opt.loc} | sisa kuota {opt.kuota}")
             else:
-                shown = buf
-            text = hint + shown
-            room = max(4, W - 2)
-            if len(text) > room:
-                text = "…" + text[-(room - 1):]
-            try:
-                s.move(y, 0)
-                s.clrtoeol()
-                s.addnstr(y, 0, text, W - 1)
-                s.refresh()
-            except curses.error:
-                pass
+                print("    target: - (belum ada opsi enabled yang cocok)")
+            print(f"    opsi={len(opts)} enabled={en}")
+        except W.WarError as exc:
+            print(f"    gagal fetch: {str(exc)[:100]}")
+            rc = 1
+    return rc
 
-        render()
-        try:
-            while True:
-                ch = s.getch()
-                if ch == -1:
-                    continue
-                if ch in (10, 13, curses.KEY_ENTER):
-                    val = buf.strip()
-                    return val or default
-                if ch in (27, 3):  # Esc / Ctrl-C
-                    return None
-                if ch in (curses.KEY_BACKSPACE, 127, 8):
-                    buf = buf[:-1]
-                    render()
-                    continue
-                if ch in (curses.KEY_DC,):
-                    buf = ""
-                    render()
-                    continue
-                if 32 <= ch <= 126 or ch >= 160:
-                    try:
-                        c = chr(ch)
-                    except ValueError:
-                        continue
-                    if maxlen and len(buf) >= maxlen:
-                        continue
-                    buf += c
-                    render()
-                # tombol lain diabaikan
-        finally:
-            try:
-                curses.curs_set(0)
-            except curses.error:
-                pass
-            s.timeout(self._timeout_ms())
-
-    def confirm(self, prompt: str) -> bool:
-        s = self.stdscr
-        if s is None:
-            return False
-        H, W = s.getmaxyx()
-        bw = min(max(44, W - 4), 88)
-        inner = bw - 4
-        lines = textwrap.wrap(prompt, width=max(10, inner))[:3] or [""]
-        bh = len(lines) + 4
-        y = max(0, (H - bh) // 2)
-        x = max(0, (W - bw) // 2)
-        s.timeout(-1)
-        try:
-            s.addnstr(y, x, "+" + "-" * (bw - 2) + "+", bw, self._attr(6))
-            for i, ln in enumerate(lines):
-                s.addnstr(y + 1 + i, x, "| " + ln.ljust(inner) + " |", bw)
-            s.addnstr(y + 1 + len(lines), x, "| " + "".ljust(inner) + " |", bw)
-            s.addnstr(y + 2 + len(lines), x, "| " + "[y] submit   [n] batal".ljust(inner) + " |", bw)
-            s.addnstr(y + 3 + len(lines), x, "+" + "-" * (bw - 2) + "+", bw, self._attr(6))
-            s.refresh()
-        except curses.error:
-            pass
-        ans = False
-        while True:
-            ch = s.getch()
-            if ch in (ord("y"), ord("Y")):
-                ans = True
-                break
-            if ch in (ord("n"), ord("N"), ord("q"), 27, 10, 13):
-                break
-        s.timeout(self._timeout_ms())
-        return ans
-
-    # -- drawing --------------------------------------------------------
-    def _init_colors(self) -> None:
-        self.color = curses.has_colors()
-        if not self.color:
-            return
-        curses.start_color()
-        try:
-            curses.use_default_colors()
-        except curses.error:
-            pass
-        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)   # title
-        curses.init_pair(2, curses.COLOR_CYAN, -1)                    # header
-        curses.init_pair(3, curses.COLOR_GREEN, -1)                   # ok/enabled
-        curses.init_pair(4, curses.COLOR_RED, -1)                     # error/dead
-        curses.init_pair(5, curses.COLOR_YELLOW, -1)                  # warning
-        curses.init_pair(6, curses.COLOR_MAGENTA, -1)                 # dim/accent
-        curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_WHITE)   # highlight
-
-    def _attr(self, pair: int, bold: bool = False, dim: bool = False, rev: bool = False) -> int:
-        if self.color:
-            a = curses.color_pair(pair)
-        else:
-            a = {
-                1: curses.A_REVERSE,
-                2: curses.A_BOLD,
-                3: curses.A_BOLD,
-                4: curses.A_BOLD,
-                5: curses.A_BOLD,
-                6: curses.A_DIM,
-                7: curses.A_REVERSE,
-            }.get(pair, 0)
-        if bold:
-            a |= curses.A_BOLD
-        if dim:
-            a |= curses.A_DIM
-        if rev:
-            a |= curses.A_REVERSE
-        return a
-
-    def _put(self, y: int, x: int, text: str, attr: int = 0, maxw: int | None = None) -> None:
-        s = self.stdscr
-        if s is None:
-            return
-        H, W = s.getmaxyx()
-        if y < 0 or y >= H or x < 0 or x >= W:
-            return
-        limit = (W - x - 1) if maxw is None else min(maxw, W - x - 1)
-        if limit <= 0:
-            return
-        try:
-            s.addnstr(y, x, text[:limit], limit, attr)
-        except curses.error:
-            pass
-
-    def _detail_lines(self) -> list[tuple[str, int]]:
-        out: list[tuple[str, int]] = []
-        a_hdr = self._attr(2)
-        a_ok = self._attr(3)
-        a_bad = self._attr(4)
-        a_warn = self._attr(5)
-        a_dim = self._attr(6)
-
-        opt = self.current_option()
-        out.append(("OPSI TERPILIH", a_hdr))
-        if not opt:
-            out.append(("(tidak ada opsi)", a_dim))
-        else:
-            out.append((f"Tanggal : {opt.date or '-'}", 0))
-            out.append((f"Lokasi  : {opt.loc or '-'}", 0))
-            out.append((f"Kuota   : {opt.kuota if opt.kuota is not None else '-'}", 0))
-            if not opt.disabled:
-                out.append(("Status  : ENABLED (bisa didaftar)", a_ok))
-            elif opt.expired:
-                out.append(("Status  : DISABLED - sudah lewat jadwal", a_bad))
-            else:
-                out.append(("Status  : DISABLED", a_warn))
-            out.append((f"Nilai   : opaque {len(opt.value)} char (disembunyikan)", a_dim))
-        out.append(("", 0))
-        out.append(("SESI & KONTROL", a_hdr))
-        out.append(("Cookie  : " + ("OK" if not self.session_dead else "HABIS (tekan L)"),
-                    a_bad if self.session_dead else a_ok))
-        out.append((f"Riwayat : {self.riwayat_rows if self.riwayat_rows is not None else '?'} baris", 0))
-        out.append((f"Captcha : t={self.captcha_t or '-'} | mode {self.args.captcha_mode}", 0))
-        out.append((f"Turnstile: {self.turnstile_desc()}", a_dim))
-        if self.last_toastr:
-            out.append(("", 0))
-            out.append(("PESAN TERAKHIR", a_hdr))
-            for m in self.last_toastr[:3]:
-                bad = ("kesalahan" in m.lower()) or ("salah" in m.lower()) or ("expired" in m.lower())
-                out.append((m, a_warn if bad else 0))
-        return out
-
-    def draw(self) -> None:
-        s = self.stdscr
-        if s is None:
-            return
-        try:
-            s.erase()
-        except curses.error:
-            return
-        H, W = s.getmaxyx()
-        if H < 16 or W < 72:
-            self._put(0, 0, "Terminal terlalu kecil (minimal 72x16). Resize atau tekan q.", 0)
-            try:
-                s.refresh()
-            except curses.error:
-                pass
-            return
-
-        # Baris 0: judul
-        title = " MAKANAN SEHAT WAR — form.undip.ac.id · pilih tanggal/lokasi lalu submit /save "
-        self._put(0, 0, title.ljust(W - 1), self._attr(1))
-
-        # Baris 1: status
-        en = self.enabled_count()
-        rw = self.riwayat_rows if self.riwayat_rows is not None else "?"
-        eff = self.args.auto_sec if self.args.auto_sec > 0 else (0.6 if self.auto_war else 0.0)
-        st = (f" opsi {len(self.options)} | enabled {en} | riwayat {rw} baris | "
-              f"fetch {self.fetch_ms:.0f}ms | poll {eff:g}s")
-        self._put(1, 0, st, 0)
-        x = len(st) + 1
-        war = "war ON" if self.auto_war else "war off"
-        seg = f" | {war}"
-        self._put(1, x, seg, self._attr(3 if self.auto_war else 6, bold=self.auto_war))
-        x += len(seg)
-        if self.session_dead:
-            seg2 = " | SESI HABIS (L=login)"
-            self._put(1, x, seg2, self._attr(4, bold=True))
-        else:
-            seg2 = " | sesi OK"
-            self._put(1, x, seg2, self._attr(3))
-        x += len(seg2)
-        if eff and not self.auto_war:
-            nxt = max(0.0, self.last_fetch + eff - time.time())
-            self._put(1, x, f" | next {nxt:.1f}s", self._attr(6))
-
-        # Baris 2: konteks
-        pref = " > ".join(self.args.lokasi) if self.args.lokasi else "(enabled pertama)"
-        ctx = f" target: {pref} | captcha: {self.args.captcha_mode} | turnstile: {self.turnstile_desc()}"
-        self._put(2, 0, ctx, self._attr(6))
-        self._put(3, 0, "-" * (W - 1), self._attr(6))
-
-        # Layout
-        main_top = 4
-        log_rows = 4
-        help_row = H - 1
-        sep_row = H - 2
-        logs_top = sep_row - log_rows
-        main_h = max(1, logs_top - main_top)
-        left_w = max(44, min(int(W * 0.60), W - 30))
-        right_x = left_w + 2
-        right_w = W - right_x - 1
-
-        for y in range(main_top, logs_top):
-            self._put(y, left_w, "|", self._attr(6))
-
-        # Daftar opsi (kiri)
-        rows_n = len(self.options)
-        cur = self.cursor if rows_n else 0
-        scroll = self.scroll
-        if cur < scroll:
-            scroll = cur
-        if cur >= scroll + main_h:
-            scroll = cur - main_h + 1
-        scroll = max(0, min(scroll, max(0, rows_n - main_h)))
-        self.scroll = scroll
-
-        if not rows_n:
-            self._put(main_top, 1, "(kosong — tekan r untuk refresh)", self._attr(6), left_w - 1)
-        for vi in range(main_h):
-            oi = scroll + vi
-            if oi >= rows_n:
-                break
-            o = self.options[oi]
-            mark = "EN " if not o.disabled else "DIS"
-            kuota = "-" if o.kuota is None else str(o.kuota)
-            tail = " | lewat" if o.expired else ""
-            txt = f" >[{oi:2d}] {mark} {short_date(o.date)} | {o.loc} | sisa {kuota}{tail}"
-            if oi != cur:
-                txt = "  " + txt[4:]
-            if o.disabled and o.expired:
-                attr = self._attr(6)
-            elif o.disabled:
-                attr = self._attr(5)
-            else:
-                attr = self._attr(3, bold=True)
-            if oi == cur:
-                txt = txt.ljust(left_w - 1)
-                attr = self._attr(7)
-            self._put(main_top + vi, 0, txt, attr, left_w - 1)
-
-        # Detail (kanan)
-        dy = main_top
-        self._put(main_top, right_x, "DETAIL", self._attr(2, bold=True), right_w)
-        dy += 1
-        for text, attr in self._detail_lines():
-            if dy >= logs_top:
-                break
-            wrapped = textwrap.wrap(text, width=max(12, right_w - 1)) if text else [""]
-            for wl in wrapped:
-                if dy >= logs_top:
-                    break
-                self._put(dy, right_x, wl, attr, right_w)
-                dy += 1
-
-        # Log panel
-        self._put(sep_row, 0, "-" * (W - 1), self._attr(6))
-        vis_logs = self.logs[-log_rows:]
-        for i in range(log_rows):
-            y = logs_top + i
-            txt = vis_logs[i] if i < len(vis_logs) else ""
-            self._put(y, 0, txt, 0 if i == len(vis_logs) - 1 else self._attr(6), W - 1)
-
-        # Help
-        help_txt = " ↑↓ pilih | Enter submit | w war | r refresh | v riwayat | L login | o captcha | q keluar "
-        self._put(help_row, 0, help_txt, self._attr(1))
-        try:
-            s.refresh()
-        except curses.error:
-            pass
-
-    # -- loop -----------------------------------------------------------
-    def tick(self) -> None:
-        if self.busy:
-            return
-        now = time.time()
-        interval = self.args.auto_sec
-        if self.auto_war and interval <= 0:
-            interval = 0.6
-        if interval and (now - self.last_fetch) >= interval:
-            self.refresh(initial=False)
-        if self.auto_war and not self.session_dead:
-            self.maybe_auto_war()
-
-    def manual_refresh(self) -> None:
-        if self.refresh(initial=False):
-            en = self.enabled_count()
-            rw = self.riwayat_rows if self.riwayat_rows is not None else "?"
-            self.log(f"refresh {self.fetch_ms:.0f}ms: opsi {len(self.options)} | enabled {en} | riwayat {rw} baris")
-        self.paint()
-
-    def run(self) -> int:
-        self.stdscr = curses.initscr()
-        try:
-            curses.set_escdelay(25)
-        except (AttributeError, curses.error):
-            pass
-        curses.noecho()
-        curses.cbreak()
-        self.stdscr.keypad(True)
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
-        self._init_colors()
-        self.stdscr.timeout(self._timeout_ms())
-        self.refresh(initial=True)
-        try:
-            while True:
-                self.tick()
-                self.draw()
-                ch = self.stdscr.getch()
-                if ch == -1:
-                    continue
-                if ch in (ord("q"), ord("Q")):
-                    break
-                elif ch in (curses.KEY_UP, ord("k")):
-                    self.move(-1)
-                elif ch in (curses.KEY_DOWN, ord("j")):
-                    self.move(1)
-                elif ch == curses.KEY_PPAGE:
-                    self.move(-8)
-                elif ch == curses.KEY_NPAGE:
-                    self.move(8)
-                elif ch in (curses.KEY_HOME, ord("g")):
-                    self.move_home()
-                elif ch in (curses.KEY_END, ord("G")):
-                    self.move_end()
-                elif ch in (10, 13, curses.KEY_ENTER, ord("s"), ord("S")):
-                    self.manual_submit()
-                elif ch in (ord("w"), ord("W")):
-                    self.toggle_auto_war()
-                elif ch in (ord("r"), ord("R")):
-                    self.manual_refresh()
-                elif ch in (ord("v"), ord("V")):
-                    if self.refresh_riwayat():
-                        self.log(f"riwayat: {self.riwayat_rows} baris")
-                    self.paint()
-                elif ch in (ord("L"),):
-                    if self.relogin():
-                        self.refresh(initial=False, allow_relogin=False)
-                    self.paint()
-                elif ch in (ord("o"), ord("O")):
-                    self.open_last_captcha()
-                elif ch == curses.KEY_RESIZE:
-                    pass
-                else:
-                    continue
-        except KeyboardInterrupt:
-            pass
-        finally:
-            try:
-                curses.curs_set(1)
-            except curses.error:
-                pass
-            try:
-                self.stdscr.keypad(False)
-            except curses.error:
-                pass
-            curses.nocbreak()
-            curses.echo()
-            curses.endwin()
-        return 0
-
-
-# ---------------------------------------------------------------------------
-# Snapshot (non-TUI, untuk scripting/verifikasi)
-# ---------------------------------------------------------------------------
-
-def snapshot(app: App) -> int:
-    if not app.refresh(initial=True, allow_relogin=True):
-        if app.session_dead:
-            print(f"sesi habis / tidak valid: {app.logs[-1] if app.logs else ''}")
-            return 3
-        print(f"gagal fetch: {app.logs[-1] if app.logs else ''}")
-        return 1
-    en = app.enabled_count()
-    print(f"# snapshot {now_wib()} | form field={len(app.fields)} | opsi={len(app.options)} | "
-          f"enabled={en} | riwayat={app.riwayat_rows} | fetch={app.fetch_ms:.0f}ms")
-    for i, o in enumerate(app.options):
-        kuota = "-" if o.kuota is None else str(o.kuota)
-        tail = " | sudah lewat jadwal" if o.expired else ""
-        print(f"[{i:2d}] {'EN ' if not o.disabled else 'DIS'} {o.date} | {o.loc} | sisa kuota {kuota}{tail}")
-    if app.args.lokasi:
-        print("# preferensi lokasi: " + " > ".join(app.args.lokasi))
-    sel = pick_option(app.options, app.args.lokasi)
-    if sel:
-        print(f"# target auto-war: {sel.date} | {sel.loc} (sisa kuota {sel.kuota})")
-    else:
-        print("# target auto-war: - (" + ("tidak ada enabled yang cocok" if en else "enabled=0") + ")")
-    return 0
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="TUI war Makanan Sehat UNDIP: pilih tanggal/lokasi lalu submit ke /makanansehat/pendaftaran/save.",
+        description="TUI dipsmbg — single/batch war Makanan Sehat UNDIP sampai QR.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Contoh:\n"
-            "  source \"$DIPSMBG_STATE_DIR/creds.env\"   # default ~/.local/state/dipsmbg/creds.env\n"
-            "  python3 tools/makanansehat_tui.py --auto-login\n"
-            "  python3 tools/makanansehat_tui.py --auto-login --auto-war --lokasi 'Student Center' \\\n"
-            "      --turnstile-token-file \"$DIPSMBG_STATE_DIR/tokens_live.txt\"\n"
-            "  python3 tools/makanansehat_tui.py --auto-login --captcha-mode api --turnstile-api\n"
+            "  python3 tools/makanansehat_tui.py\n"
+            "  python3 tools/makanansehat_tui.py --target 10:00\n"
             "  python3 tools/makanansehat_tui.py --snapshot\n"
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--cookie", help="string cookie form 'a=b; c=d'")
-    p.add_argument("--cookie-file", default=state_path("cookie_line.txt"))
-    p.add_argument("--state", default=state_path("state_form.json"))
-    p.add_argument("--auto-login", action="store_true",
-                   help="jalankan form_cookie.js (login SSO otomatis) bila cookie tidak ada/kedaluwarsa")
-    p.add_argument("--creds-file", default=state_path("creds.env"))
-    p.add_argument("--login-timeout", type=float, default=240.0)
-    p.add_argument("--lokasi", action="append", default=[],
-                   help="preferensi lokasi untuk auto-war (boleh berulang; urutan = prioritas)")
-    p.add_argument("--captcha-mode", choices=["prompt", "ocr", "api"], default="prompt",
-                   help="mode captcha (default prompt: gambar dibuka + ketik kode, saran OCR)")
-    p.add_argument("--captcha-api-key", default=os.environ.get("TWO_CAPTCHA_KEY", ""))
-    p.add_argument("--turnstile-token", default="", help="token cf-turnstile-response (sekali pakai)")
-    p.add_argument("--turnstile-token-file", default="",
-                   help="file berisi token Turnstile; dibaca ulang tiap percobaan (single-use per token)")
-    p.add_argument("--turnstile-cmd", default="",
-                   help="perintah shell yang mencetak token Turnstile di stdout (dipanggil tiap percobaan)")
-    p.add_argument("--turnstile-cmd-timeout", type=float, default=120.0)
-    p.add_argument("--turnstile-api", action="store_true",
-                   help="solve Turnstile via 2captcha TurnstileTaskProxyless (butuh key)")
-    p.add_argument("--turnstile-api-key", default=os.environ.get("TWO_CAPTCHA_KEY", ""))
-    p.add_argument("--auto-sec", type=float, default=1.0,
-                   help="interval auto-refresh halaman dalam detik (0=manual refresh; default 1.0)")
-    p.add_argument("--auto-war", action="store_true",
-                   help="langsung submit begitu ada opsi enabled yang cocok (sekali; nonaktif setelah percobaan)")
-    p.add_argument("--no-open", action="store_true",
-                   help="jangan auto-buka gambar captcha via xdg-open")
-    p.add_argument("--poll", type=float, default=0.2,
-                   help="timeout getch dalam detik (responsivitas tombol; default 0.2)")
-    p.add_argument("--out-dir", default=state_path("results"))
+    p.add_argument("--target", default="10:00", help="jam target WIB HH:MM (default 10:00)")
+    p.add_argument("--no-telegram", action="store_true",
+                   help="jangan kirim QR otomatis ke Telegram walau chat_id terisi")
+    p.add_argument("--no-monitor", action="store_true",
+                   help="matikan monitor sesi berkala (cek awal tetap jalan)")
+    p.add_argument("--monitor-interval", type=float, default=60.0,
+                   help="interval monitor sesi dalam detik (default 60)")
+    p.add_argument("--no-auto-relogin", action="store_true",
+                   help="jangan login ulang otomatis saat monitor mendapati sesi habis")
+    p.add_argument("--accounts-file", default="",
+                   help="file JSON akun (default $DIPSMBG_STATE_DIR/accounts.json)")
     p.add_argument("--snapshot", action="store_true",
-                   help="cetak state (opsi tanggal, riwayat) tanpa TUI lalu keluar")
+                   help="cetak status sesi + opsi halaman tanpa TUI lalu keluar")
     return p
 
 
 def main() -> int:
     args = build_parser().parse_args()
-    try:
-        client = make_client(args)
-    except WarError as exc:
-        if args.snapshot:
-            print(f"error: {exc}")
-        else:
-            print(f"gagal menyiapkan sesi: {exc}")
-        return 1
-    app = App(args, client)
     if args.snapshot:
-        return snapshot(app)
-    return app.run()
+        return snapshot(args.accounts_file or None)
+    app = DipsmbgApp(args)
+    app.run()
+    return 0
 
 
 if __name__ == "__main__":
