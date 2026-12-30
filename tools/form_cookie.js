@@ -20,39 +20,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-
-function loadPlaywright() {
-  const candidates = [
-    'playwright',
-    process.env.PLAYWRIGHT_MODULE,
-    path.join(os.homedir(), '.config/opencode/mcp-servers/node_modules/playwright'),
-  ].filter(Boolean);
-  for (const c of candidates) {
-    try { return require(c); } catch (_) { /* coba berikutnya */ }
-  }
-  throw new Error('modul playwright tidak ditemukan; set PLAYWRIGHT_MODULE atau NODE_PATH');
-}
+const { loadPlaywright, findChromium } = require('./browser_env.js');
 
 function stateDir() {
   const raw = (process.env.DIPSMBG_STATE_DIR || '').trim();
   if (raw) return raw.replace(/^~(?=$|\/)/, os.homedir());
   const xdg = (process.env.XDG_STATE_HOME || '').trim();
   return path.join(xdg || path.join(os.homedir(), '.local', 'state'), 'dipsmbg');
-}
-
-function findChromium() {
-  if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) return process.env.CHROME_BIN;
-  const root = path.join(os.homedir(), '.cache/ms-playwright');
-  try {
-    const dirs = fs.readdirSync(root).filter((d) => d.startsWith('chromium-')).sort().reverse();
-    for (const d of dirs) {
-      for (const rel of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
-        const p = path.join(root, d, rel);
-        if (fs.existsSync(p)) return p;
-      }
-    }
-  } catch (_) { /* biarkan playwright cari sendiri */ }
-  return undefined;
 }
 
 function parseArgs(argv) {

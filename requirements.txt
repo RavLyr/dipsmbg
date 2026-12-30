@@ -3,3 +3,4 @@ beautifulsoup4>=4.12
 ddddocr>=1.5
 textual>=8.0
 segno>=1.6
+pillow>=10.0

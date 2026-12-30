@@ -14,27 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-function loadPlaywright() {
-  const cands = ['playwright', process.env.PLAYWRIGHT_MODULE,
-    path.join(os.homedir(), '.config/opencode/mcp-servers/node_modules/playwright')];
-  for (const c of cands) { if (!c) continue; try { return require(c); } catch (_) {} }
-  throw new Error('modul playwright tidak ditemukan; jalankan: npm install');
-}
-
-function findChromium() {
-  if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) return process.env.CHROME_BIN;
-  const root = path.join(os.homedir(), '.cache/ms-playwright');
-  try {
-    const dirs = fs.readdirSync(root).filter((d) => d.startsWith('chromium-')).sort().reverse();
-    for (const d of dirs) {
-      for (const rel of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
-        const p = path.join(root, d, rel);
-        if (fs.existsSync(p)) return p;
-      }
-    }
-  } catch (_) {}
-  return undefined;
-}
+const { loadPlaywright, findChromium } = require('./browser_env.js');
 
 const args = { jobsFile: '', timeout: 45, concurrency: 2 };
 const argv = process.argv.slice(2);
