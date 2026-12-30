@@ -254,7 +254,10 @@ Alur TUI:
 5. **Log**: berwarna, auto-scroll, error terakhir di baris merah, juga ke
    `$STATE/results/tui_<YYYYMMDD>.log`.
 6. **Hasil**: `q`/`Enter` buka QR ASCII; modal `s`/Simpan PNG, Kirim Telegram. Dashboard:
-   `v` riwayat · `r` cek sesi · `l` relogin · `t` Telegram · `Esc` kembali.
+   `x` batalkan war · `v` riwayat · `r` cek sesi · `l` relogin · `t` Telegram · `Esc` kembali.
+   Menekan `S` setelah semua akun punya tiket hari ini tidak menjadwalkan ulang; bila jendela
+   hari ini lewat dan tiket belum lengkap, war dijadwalkan untuk hari berikutnya dengan notif
+   (bisa dibatalkan via `x`).
 
 ---
 

@@ -329,5 +329,28 @@ class TestQrCard(unittest.TestCase):
         self.assertGreaterEqual(img.size[0], 1000)
 
 
+class TestTuiTicketGuard(unittest.TestCase):
+    """Dasar deteksi 'war hari ini sudah selesai' di TUI."""
+
+    def test_all_have_ticket_checks_ticket_png(self):
+        import makanansehat_tui as T
+
+        accs = [
+            A.Account(alias="a", email="a@x", password="p", lokasi=3),
+            A.Account(alias="b", email="b@x", password="p", lokasi=3),
+        ]
+        s = T.DashboardScreen(accs)
+        day = "20991231"
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(T, "state_dir", lambda create=False: Path(td)):
+                self.assertFalse(s._all_have_ticket(day))
+                d = Path(td) / "tickets" / day
+                d.mkdir(parents=True)
+                (d / "a.png").write_bytes(b"x")
+                self.assertFalse(s._all_have_ticket(day))
+                (d / "b.png").write_bytes(b"x")
+                self.assertTrue(s._all_have_ticket(day))
+
+
 if __name__ == "__main__":
     unittest.main()

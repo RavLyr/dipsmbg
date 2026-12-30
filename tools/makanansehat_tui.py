@@ -401,7 +401,7 @@ FAQ_TEXT = """[bold #5eead4]◆ Panduan cepat dipsmbg — war Makanan Sehat UNDI
   - Manual: [bold]r[/] cek sesi semua akun · [bold]l[/] login ulang akun yang dipilih di tabel.
 
 [bold #e2e8f0]5. Tombol dashboard[/]
-  s MULAI WAR · r cek sesi · l login ulang · q lihat QR · v cek riwayat · t kirim Telegram · esc kembali
+  s MULAI WAR · x batalkan war · r cek sesi · l login ulang · q lihat QR · v cek riwayat · t kirim Telegram · esc kembali
 
 [bold #e2e8f0]6. Hasil & lokasi file[/]
   - QR PNG   : ~/.local/state/dipsmbg/tickets/<YYYYMMDD>/<alias>.png
@@ -792,6 +792,7 @@ STATE_COLUMNS = (
 class DashboardScreen(Screen):
     BINDINGS = [
         Binding("s", "start_war", "Mulai"),
+        Binding("x", "cancel_war", "Batal"),
         Binding("r", "check_sessions", "Cek sesi"),
         Binding("l", "relogin_selected", "Login ulang"),
         Binding("q", "show_qr", "QR"),
@@ -1027,7 +1028,10 @@ class DashboardScreen(Screen):
             m = int((rem % 3600) // 60)
             s = int(rem % 60)
             left = f"{h}j {m:02d}m {s:02d}d" if h else f"{m:02d}m {s:02d}d"
-            text = f"target {self.target.strftime('%H:%M:%S')} WIB · mulai dalam {left}"
+            if self.target.astimezone(WIB).date() != now_wib().date():
+                text = f"target besok {self.target.strftime('%d %b %H:%M:%S')} WIB · mulai dalam {left}"
+            else:
+                text = f"target {self.target.strftime('%H:%M:%S')} WIB · mulai dalam {left}"
         elif rem > -3600:
             text = f"target {self.target.strftime('%H:%M:%S')} WIB · jendela berjalan"
         else:
@@ -1149,6 +1153,16 @@ class DashboardScreen(Screen):
             pass
         return self.accounts[0].alias if self.accounts else None
 
+    def _has_ticket(self, alias: str, day: str) -> bool:
+        p = state_dir() / "tickets" / day / f"{alias}.png"
+        try:
+            return p.is_file() and p.stat().st_size > 0
+        except OSError:
+            return False
+
+    def _all_have_ticket(self, day: str) -> bool:
+        return bool(self.accounts) and all(self._has_ticket(a.alias, day) for a in self.accounts)
+
     def _start_war(self) -> None:
         if self.war_running:
             self.app.notify("War sedang berjalan.", severity="warning")
@@ -1156,7 +1170,23 @@ class DashboardScreen(Screen):
         if self._session_lock.locked():
             self.app.notify("Cek sesi masih berjalan, tunggu sebentar.", severity="warning")
             return
+        today = now_wib().date()
+        today_day = today.strftime("%Y%m%d")
         self.target = next_war_target(hhmm=self.target_hhmm)
+        planned_future = self.target.astimezone(WIB).date() != today
+        if planned_future and self._all_have_ticket(today_day):
+            n = len(self.accounts)
+            self.app.notify(
+                f"War hari ini sudah selesai: {n}/{n} akun sudah punya tiket ({today_day}). "
+                f"Tidak dijadwalkan ulang.",
+                severity="information", timeout=8)
+            self._append_log(None, {
+                "level": "OK", "ts": time.time(),
+                "msg": f"war hari ini sudah selesai: {n}/{n} akun sudah punya tiket "
+                       f"({today_day}) — tidak menjadwalkan war baru",
+            })
+            self._update_countdown()
+            return
         day = self.target.astimezone(WIB).strftime("%Y%m%d")
         holder = warlock.holder(day)
         if holder:
@@ -1175,12 +1205,19 @@ class DashboardScreen(Screen):
                 "level": "WARN", "ts": time.time(),
                 "msg": f"pra-war: akun tidak eligible akan dilewati: {', '.join(ineligible)}",
             })
-        if self.target.date() != now_wib().date():
+        if planned_future:
+            missing = [a.alias for a in self.accounts
+                       if not self._has_ticket(a.alias, today_day)]
             self._append_log(None, {
-                "level": "INFO", "ts": time.time(),
-                "msg": f"pra-war: jendela hari ini lewat; target berikutnya "
-                       f"{self.target.strftime('%d %b %H:%M')} WIB",
+                "level": "WARN", "ts": time.time(),
+                "msg": f"jendela hari ini lewat; {', '.join(missing)} belum punya tiket "
+                       f"hari ini — menjadwalkan target {self.target.strftime('%d %b %H:%M')} WIB "
+                       f"(tekan X untuk batal)",
             })
+            self.app.notify(
+                f"Jendela hari ini lewat — war dijadwalkan "
+                f"{self.target.strftime('%d %b %H:%M')} WIB. Tekan X untuk batal.",
+                severity="warning", timeout=8)
         cfg = WarConfig(target=self.target, telegram=self.telegram_enabled)
         self.engine = WarEngine(self.accounts, cfg, emit=self._engine_emit)
         self.war_running = True
@@ -1195,8 +1232,15 @@ class DashboardScreen(Screen):
         self.btn_start.disabled = True
         self.loading_row.display = True
         self.last_err.update("")
-        self.cd_static.update(f"target {self.target.strftime('%H:%M:%S')} WIB · war berjalan")
-        self.loading_text.update(f"War berjalan — target {self.target.strftime('%H:%M:%S')} WIB ...")
+        if planned_future:
+            self.cd_static.update(
+                f"war dijadwalkan {self.target.strftime('%d %b %H:%M:%S')} WIB · menunggu")
+            self.loading_text.update(
+                f"War dijadwalkan {self.target.strftime('%d %b %H:%M')} WIB — "
+                f"menunggu (X batal) ...")
+        else:
+            self.cd_static.update(f"target {self.target.strftime('%H:%M:%S')} WIB · war berjalan")
+            self.loading_text.update(f"War berjalan — target {self.target.strftime('%H:%M:%S')} WIB ...")
         self._persist_marker(
             f"run {now_wib().isoformat(timespec='seconds')} target "
             f"{self.target.isoformat(timespec='seconds')} akun "
@@ -1226,25 +1270,49 @@ class DashboardScreen(Screen):
         s = data.get("summary") or {}
         sukses = int(s.get("sukses", 0))
         total = int(s.get("total", 0))
-        self._append_log(None, {
-            "level": "OK" if sukses else "WARN", "ts": time.time(),
-            "msg": f"war selesai: sukses {sukses}/{total} · QR {s.get('qr_ok', 0)} · "
-                   f"hasil {data.get('result_path') or '-'}",
-        })
+        acc_info = s.get("accounts") or {}
+        sudah = sum(1 for v in acc_info.values() if str(v.get("status")) == "SUDAH ADA")
+        already_done = bool(total) and sukses == 0 and sudah == total
+        if already_done:
+            self._append_log(None, {
+                "level": "OK", "ts": time.time(),
+                "msg": f"war hari ini sudah selesai: {sudah}/{total} akun sudah punya tiket "
+                       f"— tidak ada yang diulang",
+            })
+            self.app.notify(
+                f"War hari ini sudah selesai: {sudah}/{total} akun sudah punya tiket.",
+                severity="information", timeout=8)
+        else:
+            self._append_log(None, {
+                "level": "OK" if sukses else "WARN", "ts": time.time(),
+                "msg": f"war selesai: sukses {sukses}/{total} · QR {s.get('qr_ok', 0)} · "
+                       f"hasil {data.get('result_path') or '-'}",
+            })
+            self.app.notify(
+                f"War selesai: {sukses}/{total} tiket · QR {s.get('qr_ok', 0)}",
+                severity="information" if sukses else "warning", timeout=8,
+            )
         self._update_summary()
         self._update_countdown()
         try:
             self.app.bell()
         except Exception:
             pass
-        self.app.notify(
-            f"War selesai: {sukses}/{total} tiket · QR {s.get('qr_ok', 0)}",
-            severity="information" if sukses else "warning", timeout=8,
-        )
 
     # -- actions ----------------------------------------------------------
     def action_start_war(self) -> None:
         self._start_war()
+
+    def action_cancel_war(self) -> None:
+        if not self.war_running or self.engine is None:
+            self.app.notify("Tidak ada war yang sedang berjalan.", severity="information")
+            return
+        self.engine.stop_event.set()
+        self._append_log(None, {
+            "level": "WARN", "ts": time.time(),
+            "msg": "war dibatalkan pengguna (X) — menunggu thread berhenti",
+        })
+        self.app.notify("Membatalkan war ...", severity="warning", timeout=6)
 
     def action_check_sessions(self) -> None:
         if self.war_running:
