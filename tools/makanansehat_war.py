@@ -81,6 +81,10 @@ class SessionExpired(WarError):
     pass
 
 
+class NotEligible(WarError):
+    """Akun login valid tetapi tidak memenuhi syarat layanan (mis. bukan mahasiswa aktif)."""
+
+
 @dataclass
 class Option:
     value: str
@@ -303,6 +307,11 @@ def _clean(text: str) -> str:
 
 
 def parse_page(html: str) -> tuple[dict[str, str], list[Option], str]:
+    if "tidak memenuhi syarat" in (html or "").lower():
+        seg = re.search(r"Maaf,?\s*anda tidak memenuhi syarat.*?(?=Verifikasi Keamanan|$)",
+                        html or "", re.I | re.S)
+        reason = _clean(seg.group(0))[:220] if seg else "akun tidak memenuhi syarat Makanan Sehat"
+        raise NotEligible(reason)
     m = FORM_RE.search(html or "")
     if not m:
         raise WarError("form #reg_ddart_covid tidak ditemukan (sesi bermasalah atau halaman berubah)")
@@ -353,6 +362,67 @@ def parse_page(html: str) -> tuple[dict[str, str], list[Option], str]:
     cm = re.search(r"captcha_image\?t=(\d+)", html or "")
     captcha_t = cm.group(1) if cm else ""
     return fields, options, captcha_t
+
+
+_HARI_ID = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+_BULAN_ID = ("Januari", "Februari", "Maret", "April", "Mei", "Juni",
+             "Juli", "Agustus", "September", "Oktober", "November", "Desember")
+
+
+def tanggal_label_id(dt: datetime) -> str:
+    """Label tanggal gaya opsi halaman, mis. 'Selasa, 29 Desember 2026'."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(WIB)
+    return f"{_HARI_ID[dt.weekday()]}, {dt.day} {_BULAN_ID[dt.month - 1]} {dt.year}"
+
+
+def _short_loc(name: str) -> str:
+    low = (name or "").lower()
+    if "pendopo" in low:
+        return "Pendopo"
+    if "sa-mwa" in low:
+        return "SA-MWA"
+    if "student" in low:
+        return "Student Center"
+    if "bardjo" in low:
+        return "Imam Bardjo"
+    return (name or "?").split(" (")[0][:18]
+
+
+def quota_summary(opts: list[Option]) -> str:
+    return ", ".join(
+        f"{_short_loc(o.loc)} {('?' if o.kuota is None else o.kuota)}" for o in opts
+    )
+
+
+def diagnose_options(opts: list[Option], prefs: list[str], now: datetime,
+                     target: datetime | None = None,
+                     taken_today: bool | None = None) -> str:
+    """Diagnosis kenapa tidak ada opsi yang dipilih; string siap tempel ke log."""
+    if not opts:
+        return " | halaman tidak memuat opsi tanggal (kemungkinan libur/belum ada jadwal)"
+    today = tanggal_label_id(now)
+    today_opts = [o for o in opts if o.date == today]
+    if not today_opts:
+        dates = sorted({o.date for o in opts if o.date})
+        tail = f"; tanggal lain: {', '.join(dates[:2])}" if dates else ""
+        return f" | tidak ada jadwal hari ini ({today}) — kemungkinan libur{tail}"
+    qtxt = quota_summary(today_opts)
+    enabled_today = [o for o in today_opts if not o.disabled]
+    if enabled_today:
+        locs = ", ".join(_short_loc(o.loc) for o in enabled_today)
+        pref_txt = ", ".join(prefs or []) or "-"
+        return f" | lokasi pilihan tidak cocok; enabled: {locs} (prefs: {pref_txt})"
+    if taken_today:
+        return (f" | semua opsi hari ini disabled — akun sudah terdaftar hari ini "
+                f"(1 tiket/tanggal); sisa kuota: {qtxt}")
+    if target is not None and now < target:
+        return f" | jendela belum buka (target {target.strftime('%H:%M:%S')} WIB); sisa kuota: {qtxt}"
+    quotas = [o.kuota for o in today_opts if o.kuota is not None]
+    if quotas and max(quotas) <= 0:
+        return f" | KUOTA HABIS di semua lokasi (sisa kuota: {qtxt})"
+    return (f" | semua opsi hari ini disabled (sisa kuota: {qtxt}; "
+            f"kemungkinan sudah terdaftar atau belum dibuka)")
 
 
 def pick_option(opts: list[Option], prefs: list[str]) -> Option | None:

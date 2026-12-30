@@ -14,8 +14,10 @@ Alur:
 
 Pemakaian:
   python3 tools/makanansehat_tui.py
-  python3 tools/makanansehat_tui.py --target 10:00
   python3 tools/makanansehat_tui.py --snapshot      # non-TUI, cek sesi + opsi
+
+Jam target (default 10:00 WIB) diatur dari menu "Jam target" di TUI;
+flag --target tetap ada hanya sebagai override opsional untuk scripting.
 
 Dependensi: textual, segno (lihat requirements.txt). Bila dipasang di luar
 site-packages (mis. /tmp/opencode/pylibs), set PYLIBS_DIR.
@@ -64,6 +66,7 @@ import makanansehat_war as W  # noqa: E402
 import qr_utils as QR  # noqa: E402
 import sessions as S  # noqa: E402
 import telegram_sender as TG  # noqa: E402
+import warlock  # noqa: E402
 from makanansehat_batch import (  # noqa: E402
     WIB,
     WarConfig,
@@ -136,6 +139,7 @@ RadioSet:focus > RadioButton.-selected > .toggle--label { background: #5eead4 22
 
 /* menu utama */
 #home { height: 1fr; padding: 2 3; }
+#home-status { height: 1; margin-bottom: 1; color: #64748b; }
 #menu { width: 64; height: auto; }
 #menu > .option-list--option { padding: 0 1; }
 #menu > .option-list--option-highlighted { background: #5eead4 18%; }
@@ -174,11 +178,17 @@ DataTable:focus > .datatable--cursor { background: #5eead4 22%; color: #f8fafc; 
             border-top: solid #1e293b; }
 #log-pane:focus { background-tint: #ffffff 0%; }
 
+/* pengaturan & FAQ */
+#settings-body { height: 1fr; padding: 1 2; }
+#faq-scroll { height: 1fr; padding: 1 2; }
+#faq-body { width: 100; max-width: 100%; height: auto; }
+
 /* modal QR */
 QRModal { align: center middle; background: #000000 70%; }
 #qr-card { width: 76; max-width: 96%; height: 90%; background: #0b1220;
            border: round #5eead4; padding: 1 2; }
 #qr-title { height: 1; }
+#qr-info { height: 3; margin-top: 1; color: #e2e8f0; }
 #qr-scroll { height: 1fr; }
 #qr-art { width: 100%; height: auto; content-align: center top; }
 #qr-meta { height: auto; color: #94a3b8; margin-top: 1; }
@@ -208,8 +218,10 @@ def _tone(value: str) -> str:
         return DIM
     if v.startswith(("OK", "VALID", "QR OK", "SUKSES")):
         return OK
-    if v.startswith(("HABIS", "GAGAL", "ERR", "FAIL")) or "TIDAK" in v:
+    if v.startswith(("HABIS", "GAGAL", "ERR", "FAIL", "LIBUR", "KUOTA HABIS")) or "TIDAK" in v:
         return ERR
+    if v.startswith("SUDAH"):
+        return WARN
     if v.startswith(("LOGIN", "CEK")) or v in ("menunggu", "WARN"):
         return WARN
     return TEXT
@@ -227,30 +239,64 @@ def select_radio(radio: RadioSet, index: int) -> None:
         buttons[index].value = True
 
 
+def parse_target_hhmm(raw: str) -> str | None:
+    """Normalisasi jam target 'HH:MM' (24 jam) → 'HH:MM'; None bila tidak valid."""
+    import re
+    m = re.fullmatch(r"\s*(\d{1,2})[:.](\d{2})\s*", raw or "")
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
+
+
 # ---------------------------------------------------------------------------
 # Menu utama
 # ---------------------------------------------------------------------------
 
 class HomeScreen(Screen):
-    BINDINGS = [Binding("q", "quit_app", "Keluar")]
+    BINDINGS = [
+        Binding("q", "quit_app", "Keluar"),
+        Binding("f1", "faq", "FAQ"),
+    ]
 
     def compose(self) -> ComposeResult:
         yield _topbar("makanan sehat war · form.undip.ac.id")
         with Vertical(id="home"):
+            yield Static("", id="home-status")
             yield OptionList(
                 Option(Text.assemble(("1", f"bold {ACCENT}"), ("  Single account      ", TEXT),
                                      ("satu akun", DIM)), id="single"),
                 Option(Text.assemble(("2", f"bold {ACCENT}"), ("  Batch / banyak akun", TEXT),
                                      ("  N akun sekaligus", DIM)), id="batch"),
-                Option(Text.assemble(("3", f"bold {DIM}"), ("  Keluar", "#94a3b8")), id="quit"),
+                Option(Text.assemble(("3", f"bold {ACCENT}"), ("  Jam target war      ", TEXT),
+                                     ("atur HH:MM", DIM)), id="target"),
+                Option(Text.assemble(("4", f"bold {ACCENT}"), ("  FAQ / panduan       ", TEXT),
+                                     ("cara pakai", DIM)), id="faq"),
+                Option(Text.assemble(("5", f"bold {DIM}"), ("  Keluar", "#94a3b8")), id="quit"),
                 id="menu",
                 compact=True,
             )
-            yield Static("↑↓ pilih · enter buka · q keluar", classes="hint")
+            yield Static("↑↓ pilih · enter buka · f1 FAQ · q keluar", classes="hint")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#menu", OptionList).focus()
+        self._update_status()
+
+    def on_screen_resume(self) -> None:
+        self._update_status()
+
+    def _update_status(self) -> None:
+        target = getattr(self.app, "target_hhmm", "10:00")
+        try:
+            n = len(A.load_accounts(getattr(self.app, "accounts_file", "") or None))
+        except ValueError:
+            n = 0
+        self.query_one("#home-status", Static).update(Text.assemble(
+            ("target ", DIM), (target, f"bold {ACCENT}"), (" WIB", DIM),
+            (f"  ·  {n} akun tersimpan", DIM)))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         oid = event.option.id
@@ -258,11 +304,144 @@ class HomeScreen(Screen):
             self.app.push_screen(CredentialsScreen(mode="single"))
         elif oid == "batch":
             self.app.push_screen(BatchScreen())
+        elif oid == "target":
+            self.app.push_screen(TargetScreen())
+        elif oid == "faq":
+            self.app.push_screen(FaqScreen())
         elif oid == "quit":
             self.app.exit()
 
     def action_quit_app(self) -> None:
         self.app.exit()
+
+    def action_faq(self) -> None:
+        self.app.push_screen(FaqScreen())
+
+
+# ---------------------------------------------------------------------------
+# Pengaturan jam target
+# ---------------------------------------------------------------------------
+
+class TargetScreen(Screen):
+    BINDINGS = [Binding("escape", "back", "Kembali")]
+
+    def compose(self) -> ComposeResult:
+        yield _topbar("pengaturan · jam target war")
+        with VerticalScroll(id="settings-body"):
+            with Vertical(id="form"):
+                yield Static(Text.assemble(
+                    ("Jam target war (WIB)\n", f"bold {TEXT}"),
+                    ("Format HH:MM 24 jam, default 10:00. Contoh: 10:00 atau 13:30.\n", DIM),
+                    ("Disimpan untuk war berikutnya; bisa diubah kapan saja sebelum war dimulai.", DIM)))
+                with Horizontal(classes="field"):
+                    yield Static("Target", classes="field-label")
+                    yield Input(value=getattr(self.app, "target_hhmm", "10:00"),
+                                placeholder="10:00", id="in-target", compact=True)
+                yield Static("", id="form-error")
+                with Horizontal(classes="btn-row"):
+                    yield Button("Simpan", id="btn-save-target", variant="primary")
+                    yield Button("Batal", id="btn-cancel-target")
+        yield Footer()
+
+    def _error(self, msg: str) -> None:
+        self.query_one("#form-error", Static).update(
+            Text(f"✖ {msg}", style=ERR) if msg else Text(""))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "btn-cancel-target":
+            self.app.pop_screen()
+            return
+        if bid != "btn-save-target":
+            return
+        norm = parse_target_hhmm(self.query_one("#in-target", Input).value)
+        if norm is None:
+            self._error("Format jam tidak valid — pakai HH:MM (contoh 10:00).")
+            return
+        self.app.target_hhmm = norm
+        self.app.notify(f"Jam target disimpan: {norm} WIB", severity="information")
+        self.app.pop_screen()
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+# ---------------------------------------------------------------------------
+# FAQ / panduan
+# ---------------------------------------------------------------------------
+
+FAQ_TEXT = """[bold #5eead4]◆ Panduan cepat dipsmbg — war Makanan Sehat UNDIP[/]
+
+[bold #e2e8f0]1. Alur singkat[/]
+  1) Menu utama: pilih [bold]Single account[/] (satu akun) atau [bold]Batch / banyak akun[/].
+  2) Single: isi Alias (opsional), Email SSO, Password, Lokasi 1–4, Fallback, Chat ID
+     (opsional) → [bold]Simpan & Lanjut[/].
+     Batch: kelola daftar akun di tabel (+ Tambah / Hapus / muat JSON) → [bold]Mulai War[/].
+  3) Di dashboard, tunggu cek sesi awal selesai (kolom Sesi = OK …).
+  4) Tekan [bold]s[/] (atau tombol ▶ MULAI WAR). Semua akun jalan paralel sampai QR siap.
+  5) Pilih baris akun lalu tekan [bold]q[/] untuk melihat QR; di modal QR tekan [bold]s[/] simpan PNG.
+
+[bold #e2e8f0]2. Jam target war[/]
+  - Default [bold]10:00 WIB[/]. Ubah dari menu utama → [bold]Jam target war[/] (format HH:MM).
+  - Urutan otomatis engine: token Turnstile ±target−200 dtk (09:56:40), prevalidasi
+    captcha ±target−12 dtk (09:59:48), poll opsi ±target−4 dtk (09:59:56), submit /save
+    begitu opsi lokasi enabled, retry maks 4× sampai target+180 dtk (10:03).
+  - Tombol [bold]s[/] di dashboard memakai jam target yang berlaku saat itu.
+    Jika sekarang masih di jendela target..target+60 menit, war langsung jalan;
+    lewat dari itu, target dijadwalkan ke hari berikutnya.
+
+[bold #e2e8f0]3. Lokasi & tiket[/]
+  - 1 = Pendopo FSM, 2 = Student Center, 3 = Imam Bardjo (default), 4 = SA-MWA.
+  - Fallback = urutan cadangan bila lokasi utama penuh, mis. ketik [bold]2,4[/].
+  - Satu akun = satu tiket per tanggal.
+
+[bold #e2e8f0]4. Sesi & login ulang[/]
+  - Sesi tersimpan per alias; dashboard mengecek otomatis saat dibuka dan tiap 60 dtk.
+  - Sesi habis → relogin otomatis (Chromium headed; butuh desktop aktif, ±20–60 dtk/akun).
+  - Manual: [bold]r[/] cek sesi semua akun · [bold]l[/] login ulang akun yang dipilih di tabel.
+
+[bold #e2e8f0]5. Tombol dashboard[/]
+  s MULAI WAR · r cek sesi · l login ulang · q lihat QR · v cek riwayat · t kirim Telegram · esc kembali
+
+[bold #e2e8f0]6. Hasil & lokasi file[/]
+  - QR PNG   : ~/.local/state/dipsmbg/tickets/<YYYYMMDD>/<alias>.png
+  - Log TUI  : ~/.local/state/dipsmbg/results/tui_<YYYYMMDD>.log
+  - Ringkasan: ~/.local/state/dipsmbg/results/batch_*.json
+
+[bold #e2e8f0]7. Tips sebelum war[/]
+  - Buka TUI minimal 10 menit sebelum jam target dan tunggu semua Sesi = OK.
+  - Jangan tidurkan laptop / tutup terminal; jangan jalankan war lain untuk akun & tanggal sama.
+  - Selesaikan perubahan lokasi/jam SEBELUM menekan s (tidak bisa diubah saat war berjalan).
+  - Chat ID Telegram opsional: bila diisi, QR dikirim otomatis begitu tiket didapat.
+
+[bold #e2e8f0]8. Kalau ada masalah[/]
+  - Sesi HABIS → tekan l atau r; pastikan browser Chromium bisa terbuka (butuh desktop).
+  - Captcha GAGAL → engine retry otomatis sampai batas waktu; cek log di panel bawah.
+  - Tidak ada SLOT / kuota habis → tercatat di log; war berhenti di deadline.
+  - Salah jadwal → esc ke menu, ubah Jam target, masuk lagi, tekan s.
+
+[bold #e2e8f0]9. Tanpa TUI (opsional, untuk scripting)[/]
+  python3 tools/makanansehat_tui.py --snapshot         cek sesi + opsi
+  python3 tools/makanansehat_batch.py --check-sessions cek sesi semua akun
+  python3 tools/makanansehat_batch.py                  war CLI (target default 10:00)
+  python3 tools/makanansehat_batch.py --now            langsung jalan (dalam jendela)
+"""
+
+
+class FaqScreen(Screen):
+    BINDINGS = [
+        Binding("escape", "back", "Kembali"),
+        Binding("q", "back", "Kembali"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield _topbar("FAQ · panduan pemakaian")
+        with VerticalScroll(id="faq-scroll"):
+            yield Static(FAQ_TEXT, id="faq-body")
+        yield Footer()
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +939,19 @@ class DashboardScreen(Screen):
         except OSError:
             pass
 
+    def _persist_marker(self, text: str) -> None:
+        try:
+            path = self._log_file_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(f"=== {text}\n")
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
     def _append_log(self, alias: str | None, data: dict[str, Any]) -> None:
         ts = _fmt_clock(float(data.get("ts", time.time())))
         level = str(data.get("level", "INFO")).upper()
@@ -866,6 +1058,15 @@ class DashboardScreen(Screen):
                 if status == "ok":
                     age = S.session_age_label(acc.alias)
                     self._push("state", acc.alias, {"sesi": f"OK {age}".strip()})
+                elif status == "ineligible":
+                    self._push("state", acc.alias, {
+                        "sesi": "TIDAK", "status": "TIDAK ELIGIBLE",
+                        "error": detail[:120],
+                    })
+                    self._push("log", acc.alias, {
+                        "level": "ERR", "ts": time.time(),
+                        "msg": f"tidak memenuhi syarat Makanan Sehat: {detail}",
+                    })
                 elif status == "expired":
                     self._push("log", acc.alias, {
                         "level": "WARN", "ts": time.time(),
@@ -905,8 +1106,9 @@ class DashboardScreen(Screen):
             self._push("ui", None, {"action": "loading", "on": False})
             if initial:
                 self._push("ui", None, {"action": "table_loading", "on": False})
-                self._initial_check_done.set()
             self._session_lock.release()
+            if initial:
+                self._initial_check_done.set()
 
     def _relogin_worker(self, alias: str) -> None:
         acc = self.by_alias.get(alias)
@@ -955,6 +1157,30 @@ class DashboardScreen(Screen):
             self.app.notify("Cek sesi masih berjalan, tunggu sebentar.", severity="warning")
             return
         self.target = next_war_target(hhmm=self.target_hhmm)
+        day = self.target.astimezone(WIB).strftime("%Y%m%d")
+        holder = warlock.holder(day)
+        if holder:
+            self.app.notify(
+                f"War lain sedang berjalan (pid {holder.get('pid', '?')}) — tunggu selesai.",
+                severity="warning")
+            self._append_log(None, {
+                "level": "WARN", "ts": time.time(),
+                "msg": f"war ditolak: kunci tanggal {day} dipegang pid {holder.get('pid', '?')}",
+            })
+            return
+        ineligible = [a.alias for a in self.accounts
+                      if str(self.state.get(a.alias, {}).get("sesi", "")).startswith("TIDAK")]
+        if ineligible:
+            self._append_log(None, {
+                "level": "WARN", "ts": time.time(),
+                "msg": f"pra-war: akun tidak eligible akan dilewati: {', '.join(ineligible)}",
+            })
+        if self.target.date() != now_wib().date():
+            self._append_log(None, {
+                "level": "INFO", "ts": time.time(),
+                "msg": f"pra-war: jendela hari ini lewat; target berikutnya "
+                       f"{self.target.strftime('%d %b %H:%M')} WIB",
+            })
         cfg = WarConfig(target=self.target, telegram=self.telegram_enabled)
         self.engine = WarEngine(self.accounts, cfg, emit=self._engine_emit)
         self.war_running = True
@@ -971,6 +1197,10 @@ class DashboardScreen(Screen):
         self.last_err.update("")
         self.cd_static.update(f"target {self.target.strftime('%H:%M:%S')} WIB · war berjalan")
         self.loading_text.update(f"War berjalan — target {self.target.strftime('%H:%M:%S')} WIB ...")
+        self._persist_marker(
+            f"run {now_wib().isoformat(timespec='seconds')} target "
+            f"{self.target.isoformat(timespec='seconds')} akun "
+            f"{', '.join(a.alias for a in self.accounts)}")
         self._append_log(None, {
             "level": "INFO", "ts": time.time(),
             "msg": f"war dimulai: target {self.target.strftime('%d %b %Y %H:%M:%S')} WIB · "
@@ -1088,7 +1318,7 @@ class DashboardScreen(Screen):
         try:
             day = now_wib().strftime("%Y%m%d")
             png_path = state_dir(create=True) / "tickets" / day / f"{alias}.png"
-            QR.save_qr_png(ticket.qr_data, png_path)
+            QR.save_qr_png(ticket.qr_data, png_path, ticket=ticket, alias=alias)
         except Exception as exc:  # noqa: BLE001
             self._push("log", alias, {"level": "WARN", "ts": time.time(),
                                       "msg": f"gagal menyimpan QR: {str(exc)[:100]}"})
@@ -1175,10 +1405,13 @@ class QRModal(ModalScreen):
             yield Static(Text.assemble(
                 ("TIKET ", f"bold {ACCENT}"), (self.alias, f"bold {TEXT}"),
                 ("  #", DIM), (str(t.no), f"bold {TEXT}")), id="qr-title")
+            yield Static(Text.assemble(
+                ("No      : ", DIM), (f"#{t.no}", f"bold {TEXT}"),
+                ("\nTanggal : ", DIM), (t.date, TEXT),
+                ("\nLokasi  : ", DIM), (t.location, f"bold {ACCENT}")), id="qr-info")
             with VerticalScroll(id="qr-scroll"):
                 yield Static(Text.from_markup(QR.qr_rich_markup(t.qr_data)), id="qr-art")
-            yield Static(Text(f"{t.date} · {t.location}\nPNG: {self.qr_path or '-'}"),
-                         id="qr-meta")
+            yield Static(Text(f"PNG: {self.qr_path or '-'}"), id="qr-meta")
             with Horizontal(id="qr-buttons"):
                 if self.chat_id:
                     yield Button("Kirim Telegram", id="qr-tg", variant="primary")
@@ -1193,13 +1426,13 @@ class QRModal(ModalScreen):
 
     def action_save_png(self) -> None:
         try:
-            path = QR.save_qr_png(self.ticket.qr_data, self._target_png())
+            path = QR.save_qr_png(self.ticket.qr_data, self._target_png(),
+                                  ticket=self.ticket, alias=self.alias)
         except Exception as exc:  # noqa: BLE001
             self.app.notify(f"Gagal simpan PNG: {str(exc)[:100]}", severity="error", timeout=6)
             return
         self.qr_path = str(path)
-        self.query_one("#qr-meta", Static).update(
-            Text(f"{self.ticket.date} · {self.ticket.location}\nPNG: {path}"))
+        self.query_one("#qr-meta", Static).update(Text(f"PNG: {path}"))
         self.app.notify(f"QR disimpan: {path}", severity="information", timeout=6)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -1211,9 +1444,17 @@ class QRModal(ModalScreen):
         elif bid == "qr-tg":
             t = self.ticket
             caption = f"Tiket Makanan Sehat #{t.no} · {t.date} · {t.location}"
-            ok, msg = TG.send_photo(self.chat_id, self.qr_path or "", caption)
-            self.app.notify("QR dikirim ke Telegram." if ok else f"Kirim Telegram gagal: {msg}",
-                            severity="information" if ok else "error", timeout=6)
+            threading.Thread(target=self._tg_worker, args=(caption,),
+                             daemon=True, name="qr-telegram").start()
+
+    def _tg_worker(self, caption: str) -> None:
+        ok, msg = TG.send_photo(self.chat_id, self.qr_path or "", caption)
+        text = "QR dikirim ke Telegram." if ok else f"Kirim Telegram gagal: {msg}"
+        sev = "information" if ok else "error"
+        try:
+            self.app.call_from_thread(self.app.notify, text, severity=sev, timeout=6)
+        except Exception:  # noqa: BLE001
+            pass
 
     def action_close(self) -> None:
         self.dismiss()
@@ -1230,7 +1471,8 @@ class DipsmbgApp(App):
 
     def __init__(self, args: argparse.Namespace):
         super().__init__()
-        self.target_hhmm = args.target
+        raw_target = getattr(args, "target", "") or "10:00"
+        self.target_hhmm = parse_target_hhmm(raw_target) or "10:00"
         self.telegram_enabled = not args.no_telegram
         self.auto_relogin = not args.no_auto_relogin
         self.no_monitor = args.no_monitor
@@ -1291,11 +1533,12 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Contoh:\n"
             "  python3 tools/makanansehat_tui.py\n"
-            "  python3 tools/makanansehat_tui.py --target 10:00\n"
             "  python3 tools/makanansehat_tui.py --snapshot\n"
+            "Jam target diatur di dalam TUI (menu \"Jam target war\"); --target opsional.\n"
         ),
     )
-    p.add_argument("--target", default="10:00", help="jam target WIB HH:MM (default 10:00)")
+    p.add_argument("--target", default="",
+                   help="opsional — override jam target WIB HH:MM (default 10:00; bisa diubah di TUI)")
     p.add_argument("--no-telegram", action="store_true",
                    help="jangan kirim QR otomatis ke Telegram walau chat_id terisi")
     p.add_argument("--no-monitor", action="store_true",

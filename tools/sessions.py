@@ -105,7 +105,7 @@ def load_cookie_for(alias: str) -> dict[str, str]:
 def check_account(alias: str) -> tuple[str, str]:
     """Cek sesi lewat GET halaman form.
 
-    Return: ("ok", "") | ("expired", alasan) | ("error", alasan).
+    Return: ("ok", "") | ("expired", alasan) | ("ineligible", alasan) | ("error", alasan).
     """
     cookies = load_cookie_for(alias)
     if not cookies:
@@ -117,6 +117,8 @@ def check_account(alias: str) -> tuple[str, str]:
         return "ok", ""
     except W.SessionExpired as exc:
         return "expired", str(exc)[:160]
+    except W.NotEligible as exc:
+        return "ineligible", str(exc)[:220]
     except W.WarError as exc:
         return "error", str(exc)[:160]
 

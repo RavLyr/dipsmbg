@@ -36,8 +36,12 @@ dipsmbg/
 │   ├── makanansehat_batch.py    # orkestrator batch (CLI + engine untuk TUI)
 │   ├── makanansehat_tui.py      # TUI Textual (single/batch) + --snapshot
 │   ├── qr_utils.py              # parse tiket dari riwayat + QR PNG/ASCII
+│   ├── fonts/                   # Liberation Serif (Regular/Bold/Italic) + lisensi — font kartu kupon
 │   ├── telegram_sender.py       # kirim PNG QR ke Telegram (opsional)
+│   ├── warlock.py               # kunci eksklusif war per tanggal (flock, cegah TUI+CLI tumpang tindih)
 │   └── try_save.py              # uji terkontrol POST /save (default dry-run)
+├── tests/
+│   └── test_war.py              # unit test inti (tanpa jaringan/kredensial)
 ├── requirements.txt
 ├── package.json
 ├── LICENSE
@@ -93,6 +97,7 @@ Isi yang dibuat tool (semua di luar repo, file sensitif mode 600):
 | `accounts/<alias>/` | sesi terisolasi per akun: `state_form.json`, `cookie_line.txt`, `tokens_live.txt`, `session.json` | 700/600 |
 | `tickets/<YYYYMMDD>/<alias>.png` | QR tiket hasil war per akun | 600 |
 | `telegram.env` | `TELEGRAM_BOT_TOKEN=...` (opsional, dibuat manual) | 600 |
+| `locks/war-<YYYYMMDD>.lock` | kunci eksklusif war per tanggal (pid/target/started_at) | 600 |
 | `results/` | JSON hasil batch, HTML mentah, `tui_YYYYMMDD.log` (tanpa password/cookie/token/payload QR) | 700/600 |
 
 Siapkan kredensial single akun sekali (jangan pernah commit):
@@ -135,7 +140,16 @@ Catatan teknis:
 - **QR tiket** — di halaman `riwayat`, tiket terbaru punya
   `<div class="qr-container" data-id="...">` (payload dirender client-side oleh qrcodejs).
   Tool mengambil `data-id`, lalu menggambar QR sendiri dengan `segno` (PNG + ASCII half-block).
-  Payload QR bersifat pribadi (setara tiket) — tidak pernah ditulis ke log/JSON hasil.
+  PNG tiket (`$STATE/tickets/<YYYYMMDD>/<alias>.png`) berbentuk **kartu kupon** gaya
+  kartu fisik UNDIP (referensi 708×481, dirender 2× menjadi 1416×974): bingkai hitam
+  tipis, QR di kiri atas, kolom kanan berisi judul `Kupon Makanan Sehat`, nomor kupon
+  biru bergaris bawah, tanggal ISO (`2026-12-30`) dengan ikon kalender, dan lokasi
+  dengan ikon pin; di bawahnya disclaimer miring `*Harap membawa kupon ini dalam bentuk
+  digital ataupun cetak` serta peringatan terakota tentang kupon pribadi. Font
+  **Liberation Serif** (Regular/Bold/Italic, dibundel di `tools/fonts/`). QR di kartu
+  tetap bisa dipindai (quiet zone + kontras). Payload QR bersifat pribadi (setara
+  tiket) — tidak pernah ditulis ke log/JSON hasil. Modal QR TUI tetap menampilkan baris
+  `No / Tanggal / Lokasi` di atas QR.
 - **Timing** — pada 28 Des 2026 opsi enabled sudah tampil di render 09:59:59.046 WIB dan
   tiket berhasil didapat 10:00:02.682 WIB (1× `POST /save`, kuota masih 100).
 
@@ -279,7 +293,10 @@ python3 tools/makanansehat_batch.py --now          # langsung jalan (dalam jende
 ```
 
 Opsi lain: `--accounts-file PATH` (default `$DIPSMBG_STATE_DIR/accounts.json`),
-`--no-telegram`, `--no-auto-relogin`, `--poll 0.12`, `--max-attempts 4`, `--out-dir DIR`.
+`--only alias1,alias2` (batasi akun tertentu), `--no-telegram`, `--no-auto-relogin`,
+`--poll 0.12`, `--max-attempts 4`, `--out-dir DIR`.
+Bila war lain untuk tanggal yang sama sedang berjalan (lock `locks/war-<YYYYMMDD>.lock`),
+CLI berhenti dengan exit code 3 dan pesan pemegang lock — tidak ada `/save` ganda.
 Tiap akun dijalankan di thread sendiri dan kegagalan satu akun tidak menghentikan akun lain.
 Hasil ditulis ke `$STATE/results/batch_<tanggal>_<jam>.json` (tanpa password/cookie/token/payload QR).
 
@@ -287,16 +304,23 @@ Hasil ditulis ke `$STATE/results/batch_<tanggal>_<jam>.json` (tanpa password/coo
 
 ```bash
 python3 tools/makanansehat_tui.py
-python3 tools/makanansehat_tui.py --target 10:00
 python3 tools/makanansehat_tui.py --accounts-file ~/.local/state/dipsmbg/accounts.json
 python3 tools/makanansehat_tui.py --no-monitor --monitor-interval 60
 ```
 
+Jam target (default `10:00` WIB) diatur di dalam TUI lewat menu **Jam target war**
+(format `HH:MM`), jadi tidak perlu flag CLI. `--target HH:MM` tetap tersedia sebagai
+override opsional untuk scripting.
+
 Alur TUI:
 
-1. **Menu utama** (tampilan datar/minimal): `↑↓` pilih lalu `Enter` — `1 Single account`,
-   `2 Batch / banyak akun`, `3 Keluar` (`q` juga keluar). Semua layar memakai header satu
-   baris dengan watermark `◆ DHANXXII` dan footer berisi tombol pintas.
+1. **Menu utama** (tampilan datar/minimal): status `target <HH:MM> WIB · N akun tersimpan`
+   di atas menu, lalu `↑↓` pilih dan `Enter` — `1 Single account`, `2 Batch / banyak akun`,
+   `3 Jam target war`, `4 FAQ / panduan`, `5 Keluar` (`q` juga keluar, `F1` buka FAQ).
+   Semua layar memakai header satu baris dengan watermark `◆ DHANXXII` dan footer berisi
+   tombol pintas. **FAQ / panduan** berisi ringkasan alur, jadwal engine, arti lokasi &
+   fallback, tombol dashboard, lokasi file hasil, tips sebelum war, dan troubleshooting
+   (bisa di-scroll, `Esc`/`q` kembali).
 2. **Single**: isi alias, email SSO, password, pilih lokasi 1–4 (radio 2×2), fallback
    opsional, `chat_id` Telegram opsional → simpan → dashboard.
    **Batch**: tambah akun satu per satu lewat form, atau muat file JSON.
@@ -315,6 +339,14 @@ Alur TUI:
    - verifikasi `riwayat` → ambil QR → simpan PNG di `$STATE/tickets/<YYYYMMDD>/<alias>.png`
      → kirim Telegram bila `chat_id` dan bot token tersedia.
    Kegagalan tiap akun terisolasi; akun lain lanjut.
+   Pengaman tambahan: preflight wajib bisa membaca riwayat (baseline), tiket dianggap sah
+   hanya bila tanggalnya == tanggal target dan nomor/baris riwayat berubah; setelah
+   `/save` timeout/5xx riwayat dicek dulu sebelum retry (tidak ada `/save` ganda);
+   akun yang tidak memenuhi syarat ditandai `TIDAK` / `TIDAK ELIGIBLE` dan dilewati;
+   lock per tanggal mencegah war ganda; poll memakai backoff eksponensial + jitter;
+   deteksi `LIBUR`/`KUOTA HABIS` menunggu 3× poll berturut-turut (≥2 dtk) setelah
+   jendela buka; token Turnstile >260 dtk dibuang; sesi >2,5 jam di-refresh sebelum
+   token; gap waktu besar (suspend/loncat jam) menghentikan poll dengan error jelas.
 5. **Log berwarna** di panel bawah (`[jam] [alias] [OK|WARN|ERR] pesan`), auto-scroll;
    error terakhir ditempel di baris merah di atas log; log juga ditulis ke
    `$STATE/results/tui_<YYYYMMDD>.log` (tanpa password/cookie/token/payload QR).
@@ -326,8 +358,9 @@ Alur TUI:
 Binding dashboard: `S` Mulai · `R` Cek sesi · `L` Login ulang · `Q` QR · `V` Riwayat ·
 `T` Telegram · `Esc` Kembali. Modal QR: `S` Simpan PNG · `Esc` Tutup.
 
-Opsi CLI TUI: `--target HH:MM` (default 10:00), `--accounts-file`, `--no-telegram`,
-`--no-monitor`, `--monitor-interval`, `--no-auto-relogin`, `--snapshot`.
+Opsi CLI TUI: `--accounts-file`, `--no-telegram`, `--no-monitor`, `--monitor-interval`,
+`--no-auto-relogin`, `--snapshot`, dan `--target HH:MM` (opsional; override jam target
+yang diatur di menu TUI).
 
 ---
 
@@ -371,3 +404,13 @@ dipakai juga oleh orkestrator batch/TUI.
 ## Lisensi
 
 MIT — lihat [`LICENSE`](LICENSE).
+
+## Tes
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Unit test tanpa jaringan/kredensial: `next_war_target`, `parse_page` (termasuk akun
+tidak eligible), `pick_option`, `diagnose_options`, verifikasi tiket anti-false-positive,
+skenario `/save` timeout → cek riwayat sebelum retry, dan lock war per tanggal.

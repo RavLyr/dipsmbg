@@ -20,8 +20,9 @@ maupun payload QR ke log/result JSON.
 from __future__ import annotations
 
 import argparse
-import os
 import json
+import os
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ import makanansehat_war as W
 import qr_utils as QR
 import sessions as S
 import telegram_sender as TG
+import warlock
 from accounts import Account, lokasi_label, lokasi_name
 from captcha_solver import CaptchaSolver
 from paths import state_dir
@@ -92,6 +94,9 @@ class WarConfig:
     telegram: bool = True
     auto_relogin: bool = True
     login_timeout: float = 240.0
+    use_lock: bool = True
+    session_refresh_age_s: float = 150 * 60.0  # sesi lebih tua dari ini di-refresh sebelum token
+    token_max_age_s: float = 260.0             # token Turnstile TTL ±300 dtk
     out_dir: Path = field(default_factory=lambda: state_dir() / "results")
 
 
@@ -119,6 +124,7 @@ class WarEngine:
         self._tickets: dict[str, QR.TicketInfo] = {}
         self._baseline: dict[str, int | None] = {}
         self._prev_ticket_no: dict[str, str | None] = {}
+        self._had_target_ticket: dict[str, QR.TicketInfo | None] = {}
         self._used_tokens = {a.alias: 0 for a in self.accounts}
         self._token_results: dict[str, bool] = {}
         self._token_stage_done = threading.Event()
@@ -127,6 +133,9 @@ class WarEngine:
         self._solver: CaptchaSolver | None = None
         self._solver_error = ""
         self._solver_lock = threading.Lock()
+        self._login_lock = threading.Lock()
+        self._lock: warlock.WarLock | None = None
+        self._lock_error = ""
 
         self._started_at: float | None = None
         self._finished_at: float | None = None
@@ -179,29 +188,64 @@ class WarEngine:
         age = S.session_age_label(alias)
         return f"OK {age}".strip()
 
+    @staticmethod
+    def _session_age_s(alias: str) -> float | None:
+        info = S.session_info(alias)
+        ts = info.get("logged_in_at")
+        try:
+            return max(0.0, time.time() - float(ts)) if ts else None
+        except (TypeError, ValueError):
+            return None
+
     def _fail(self, alias: str, msg: str, status: str = "GAGAL") -> None:
         self.set_state(alias, status=status, error=msg)
         self.log(alias, msg, "ERR")
 
-    def _riwayat_marker(self, alias: str) -> tuple[int | None, str | None]:
-        client = self._client(alias)
-        if client is None:
-            return None, None
-        try:
-            html = client.riwayat()
-        except W.WarError:
-            return None, None
-        rows = W.count_riwayat_rows(html)
-        t = QR.latest_ticket(html)
-        return rows, (t.no if t else None)
+    def _riwayat_marker(self, alias: str, attempts: int = 3) -> tuple[int | None, str | None, QR.TicketInfo | None]:
+        """Baca jumlah baris + tiket terbaru riwayat (retry singkat, None bila gagal)."""
+        for i in range(max(1, attempts)):
+            client = self._client(alias)
+            if client is None:
+                return None, None, None
+            try:
+                html = client.riwayat()
+            except W.WarError:
+                if i + 1 < attempts:
+                    time.sleep(0.4 * (i + 1))
+                continue
+            rows = W.count_riwayat_rows(html)
+            t = QR.latest_ticket(html)
+            return rows, (t.no if t else None), t
+        return None, None, None
+
+    def _ticket_for_target_date(self, ticket: QR.TicketInfo | None) -> bool:
+        """True bila tiket terbaru sudah untuk tanggal target war (1 tiket/tanggal)."""
+        if ticket is None:
+            return False
+        target_label = W.tanggal_label_id(self.cfg.target)
+        return (ticket.date or "").strip().lower() == target_label.lower()
+
+    def _already_registered(self, alias: str, ticket: QR.TicketInfo) -> bool:
+        """Catat + laporkan akun yang sudah punya tiket di tanggal target."""
+        self._had_target_ticket[alias] = ticket
+        label = f"#{ticket.no} · {ticket.date} · {ticket.location}"
+        self.set_state(alias, status="SUDAH ADA", tiket=label[:52], error="")
+        self.log(alias, f"sudah punya tiket tanggal target ({label}) — "
+                        f"1 akun = 1 tiket per tanggal, war dilewati", "WARN")
+        return False
+
+    def _relogin(self, acc: Account) -> tuple[bool, str]:
+        """Login ulang terserialisasi — hanya satu browser login pada satu waktu."""
+        with self._login_lock:
+            self.set_state(acc.alias, sesi="LOGIN…")
+            return S.relogin_account(acc.alias, acc, timeout=self.cfg.login_timeout)
 
     def _relogin_inline(self, acc: Account) -> bool:
         alias = acc.alias
-        self.set_state(alias, sesi="LOGIN…")
         self.log(alias, "login ulang SSO (form_cookie.js) ...", "WARN")
-        ok, msg = S.relogin_account(alias, acc, timeout=self.cfg.login_timeout)
+        ok, msg = self._relogin(acc)
         if ok:
-            self.set_state(alias, sesi=self._sesi_label(alias))
+            self.set_state(alias, sesi=self._sesi_label(alias), error="")
             self.log(alias, f"login ulang OK: {msg}", "OK")
             return True
         self.set_state(alias, sesi="HABIS", error=f"login: {msg}")
@@ -214,30 +258,40 @@ class WarEngine:
         S.ensure_account_dir(alias)
         self.set_state(alias, sesi="CEK…")
         status, detail = S.check_account(alias)
-        if status == "ok":
-            self.set_state(alias, sesi=self._sesi_label(alias), error="")
-            base, prev_no = self._riwayat_marker(alias)
-            self._baseline[alias] = base
-            self._prev_ticket_no[alias] = prev_no
-            self.log(alias, f"sesi OK | riwayat awal: {base if base is not None else '?'} baris")
-            return True
-        if status == "expired":
-            if self.cfg.auto_relogin:
-                self.log(alias, "sesi habis/tidak ada; login SSO otomatis ...", "WARN")
-                self.set_state(alias, sesi="LOGIN…")
-                ok, msg = S.relogin_account(alias, acc, timeout=self.cfg.login_timeout)
-                if ok:
-                    self.set_state(alias, sesi=self._sesi_label(alias), error="")
-                    self.log(alias, f"login SSO OK: {msg}", "OK")
-                    base, prev_no = self._riwayat_marker(alias)
-                    self._baseline[alias] = base
-                    self._prev_ticket_no[alias] = prev_no
-                    return True
+        if status == "expired" and self.cfg.auto_relogin:
+            self.log(alias, "sesi habis/tidak ada; login SSO otomatis ...", "WARN")
+            ok, msg = self._relogin(acc)
+            if ok:
+                self.log(alias, f"login SSO OK: {msg}", "OK")
+                status, detail = S.check_account(alias)
+            else:
                 self.set_state(alias, sesi="HABIS", status="GAGAL", error=f"login: {msg}")
                 self.log(alias, f"login SSO gagal: {msg}", "ERR")
                 return False
-            self.set_state(alias, sesi="HABIS", status="GAGAL", error="sesi habis")
-            self.log(alias, f"sesi habis: {detail} (auto-relogin nonaktif)", "ERR")
+        if status == "ineligible":
+            self.set_state(alias, sesi="TIDAK", status="TIDAK ELIGIBLE", error=detail)
+            self.log(alias, f"tidak memenuhi syarat Makanan Sehat: {detail}", "ERR")
+            return False
+        if status == "ok":
+            self.set_state(alias, sesi=self._sesi_label(alias), error="")
+            base, prev_no, last_t = self._riwayat_marker(alias)
+            if base is None:
+                self._fail(alias, "riwayat tidak bisa dibaca — preflight dibatalkan")
+                return False
+            self._baseline[alias] = base
+            self._prev_ticket_no[alias] = prev_no
+            self.log(alias, f"sesi OK | riwayat awal: {base} baris")
+            if self._ticket_for_target_date(last_t):
+                assert last_t is not None
+                return self._already_registered(alias, last_t)
+            return True
+        if status == "expired":
+            if self.cfg.auto_relogin:
+                self.set_state(alias, sesi="HABIS", status="GAGAL", error=f"login: {detail}")
+                self.log(alias, f"login SSO gagal: {detail}", "ERR")
+            else:
+                self.set_state(alias, sesi="HABIS", status="GAGAL", error="sesi habis")
+                self.log(alias, f"sesi habis: {detail} (auto-relogin nonaktif)", "ERR")
             return False
         self.set_state(alias, sesi="WARN", status="GAGAL", error=detail)
         self.log(alias, f"cek sesi error: {detail}", "ERR")
@@ -254,7 +308,10 @@ class WarEngine:
             est_lead = 40.0 + (n + concurrency - 1) // max(1, concurrency) * 30.0
             lead = max(self.cfg.token_lead_s, min(240.0, est_lead))
             start_ts = max(time.time(), target_ts - lead)
-            if not self._wait_until(start_ts):
+            # Checkpoint sesi lebih awal (T-(lead+180s)) supaya relogin terserialisasi
+            # tidak memakan waktu generate token di menit terakhir.
+            refresh_ts = max(time.time(), min(start_ts, target_ts - (lead + 180.0)))
+            if not self._wait_until(refresh_ts):
                 return
             if not accounts or self.stop_event.is_set():
                 return
@@ -263,21 +320,35 @@ class WarEngine:
             for acc in accounts:
                 alias = acc.alias
                 status, detail = S.check_account(alias)
-                if status != "ok":
-                    if status == "expired" and self.cfg.auto_relogin:
-                        self.log(alias, "sesi habis sebelum token; login ulang SSO ...", "WARN")
-                        self.set_state(alias, sesi="LOGIN…")
-                        ok_login, msg_login = S.relogin_account(
-                            alias, acc, timeout=self.cfg.login_timeout)
+                if status == "ok":
+                    age_s = self._session_age_s(alias)
+                    if (self.cfg.auto_relogin and age_s is not None
+                            and age_s > self.cfg.session_refresh_age_s):
+                        self.log(alias, f"sesi lama ({int(age_s // 60)}m) — refresh login "
+                                        f"sebelum token ...", "WARN")
+                        ok_login, msg_login = self._relogin(acc)
                         if ok_login:
-                            self.set_state(alias, sesi=self._sesi_label(alias))
-                            self.log(alias, f"login ulang OK: {msg_login}", "OK")
-                            status = "ok"
+                            self.log(alias, f"refresh login OK: {msg_login}", "OK")
+                            status, detail = S.check_account(alias)
                         else:
-                            self.set_state(alias, sesi="HABIS", token="ERR")
-                            self.log(alias, f"login ulang gagal: {msg_login}", "ERR")
+                            status, detail = "expired", msg_login
+                            self.set_state(alias, sesi="HABIS")
+                            self.log(alias, f"refresh login gagal: {msg_login}", "ERR")
+                elif status == "expired" and self.cfg.auto_relogin:
+                    self.log(alias, "sesi habis sebelum token; login ulang SSO ...", "WARN")
+                    ok_login, msg_login = self._relogin(acc)
+                    if ok_login:
+                        self.log(alias, f"login ulang OK: {msg_login}", "OK")
+                        status, detail = S.check_account(alias)
                     else:
-                        self.log(alias, f"cek sesi sebelum token: {status} {detail}".strip(), "WARN")
+                        status, detail = "expired", msg_login
+                        self.set_state(alias, sesi="HABIS")
+                        self.log(alias, f"login ulang gagal: {msg_login}", "ERR")
+                if status == "ineligible":
+                    self.set_state(alias, sesi="TIDAK", status="TIDAK ELIGIBLE", error=detail)
+                    self.log(alias, f"tidak memenuhi syarat: {detail}", "WARN")
+                elif status != "ok":
+                    self.log(alias, f"cek sesi sebelum token: {status} {detail}".strip(), "WARN")
                 if status != "ok":
                     self._token_results[alias] = False
                     self.set_state(alias, token="ERR")
@@ -291,6 +362,8 @@ class WarEngine:
                     "append": False,
                 })
             if not jobs:
+                return
+            if not self._wait_until(start_ts):
                 return
             self.log(None, f"generate token Turnstile {len(jobs)} akun "
                            f"(headed, concurrency {concurrency}, ±20-27 dtk/akun) ...")
@@ -335,15 +408,33 @@ class WarEngine:
     def _next_token(self, alias: str, deadline_ts: float) -> tuple[str, bool]:
         """Ambil token berikutnya dari file; tunggu token stage selesai bila perlu.
 
-        Return (token, waited): waited=True bila sempat menunggu.
+        Token yang umurnya melewati TTL ±300 dtk (mtime file) dibuang agar tidak
+        dipakai saat /save. Return (token, waited): waited=True bila sempat menunggu.
         """
         idx = self._used_tokens[alias]
         waited = False
+        tok_path = S.account_paths(alias)["tokens"]
         while not self.stop_event.is_set() and time.time() < deadline_ts:
+            try:
+                mtime = tok_path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
             toks = S.read_tokens(alias)
             if len(toks) > idx:
-                self._used_tokens[alias] = idx + 1
-                return toks[idx], waited
+                age = (time.time() - mtime) if mtime else 0.0
+                if age <= self.cfg.token_max_age_s:
+                    self._used_tokens[alias] = idx + 1
+                    return toks[idx], waited
+                if self._token_stage_done.is_set():
+                    self.log(alias, f"token Turnstile kedaluwarsa ({age:.0f} dtk) — "
+                                    f"dibuang, perlu regenerasi", "WARN")
+                    try:
+                        tok_path.write_text("", encoding="utf-8")
+                        os.chmod(tok_path, 0o600)
+                    except OSError:
+                        pass
+                    self._used_tokens[alias] = 0
+                    return "", waited
             if self._token_stage_done.is_set():
                 done_at = self._token_stage_done_at or 0.0
                 if time.time() - done_at > 0.3:
@@ -396,10 +487,24 @@ class WarEngine:
         return False, attempt, time.time() - t0, "captcha tidak valid sampai batas percobaan"
 
     # -- verifikasi riwayat ----------------------------------------------
+    def _ticket_matches_target(self, ticket: QR.TicketInfo | None) -> bool:
+        if ticket is None:
+            return False
+        target_label = W.tanggal_label_id(self.cfg.target)
+        return (ticket.date or "").strip().lower() == target_label.lower()
+
     def _verify_ticket(self, client: W.FormClient, alias: str,
                        baseline: int | None, prev_no: str | None,
-                       deadline_ts: float) -> tuple[QR.TicketInfo | None, int | None]:
+                       deadline_ts: float,
+                       max_wait_s: float | None = None) -> tuple[QR.TicketInfo | None, int | None]:
+        """Tiket baru = tanggal == tanggal target DAN (baris nambah atau nomor berubah).
+
+        Tidak menerima tiket lama sebagai bukti sukses: baseline & prev_no dari preflight
+        wajib diketahui; bila keduanya None verifikasi dianggap gagal.
+        """
         last_rows: int | None = None
+        end_ts = deadline_ts if max_wait_s is None else min(deadline_ts, time.time() + max_wait_s)
+        last_warn = 0.0
         for i in range(12):
             if self.stop_event.is_set():
                 break
@@ -410,24 +515,53 @@ class WarEngine:
                 return None, last_rows
             except W.WarError as exc:
                 self.log(alias, f"cek riwayat gagal: {str(exc)[:100]}", "WARN")
+                if time.time() + 0.25 >= end_ts:
+                    break
                 time.sleep(0.25)
                 continue
             rows = W.count_riwayat_rows(html)
             last_rows = rows
             t = QR.latest_ticket(html)
-            is_new = False
-            if baseline is not None and rows > baseline:
-                is_new = True
-            if t is not None and prev_no is not None and t.no != prev_no:
-                is_new = True
-            if baseline is None and prev_no is None and t is not None:
-                is_new = True
-            if is_new and t is not None:
-                return t, rows
-            if time.time() >= deadline_ts:
+            if t is not None:
+                changed = ((baseline is not None and rows > baseline)
+                           or (prev_no is not None and t.no != prev_no))
+                if changed and self._ticket_matches_target(t):
+                    return t, rows
+                if changed and not self._ticket_matches_target(t) and time.time() - last_warn >= 2.0:
+                    last_warn = time.time()
+                    self.log(alias, f"riwayat berubah tapi tiket terbaru bukan tanggal target "
+                                    f"({t.date}) — belum dianggap sukses", "WARN")
+            if time.time() >= end_ts:
                 break
             time.sleep(0.25 if i < 4 else 0.5)
         return None, last_rows
+
+    def _revalidate_captcha(self, client: W.FormClient, acc: Account,
+                            deadline_ts: float) -> tuple[W.FormClient | None, bool, str]:
+        """Pre-validasi captcha; bila sesi habis, relogin sekali lalu ulangi."""
+        alias = acc.alias
+        self.set_state(alias, captcha="VALIDASI…")
+        err = ""
+        try:
+            ok, att, dur, err = self._prevalidate(client, self.cfg.captcha_max_attempts, deadline_ts)
+        except W.SessionExpired as exc:
+            self.log(alias, f"sesi habis saat pre-validasi: {exc}", "WARN")
+            if not self._relogin_inline(acc):
+                return None, False, "sesi habis saat pre-validasi"
+            client = self._client(alias)
+            if client is None:
+                return None, False, "cookie sesi tidak ada"
+            try:
+                ok, att, dur, err = self._prevalidate(
+                    client, self.cfg.captcha_max_attempts, deadline_ts)
+            except W.SessionExpired as exc2:
+                return client, False, f"sesi habis: {exc2}"
+        if not ok:
+            self.set_state(alias, captcha="GAGAL")
+            return client, False, err
+        self.set_state(alias, captcha=f"VALID {att}x")
+        self.log(alias, f"captcha VALID ({att} percobaan, {dur:.2f} dtk)", "OK")
+        return client, True, ""
 
     # -- war worker per akun ---------------------------------------------
     def _war_worker(self, acc: Account) -> None:
@@ -436,15 +570,24 @@ class WarEngine:
         target_ts = cfg.target.timestamp()
         deadline_ts = target_ts + cfg.deadline_s
         try:
+            baseline = self._baseline.get(alias)
+            if baseline is None or alias not in self._prev_ticket_no:
+                self._fail(alias, "baseline riwayat belum terbaca — war dibatalkan", status="GAGAL")
+                return
+
             # 0) Checkpoint sesi T-2 menit (sebelum pre-validasi captcha)
             cp_ts = target_ts - 120.0
             if time.time() < cp_ts:
                 if not self._wait_until(cp_ts):
                     return
-                status, _detail = S.check_account(alias)
+                status, detail = S.check_account(alias)
                 if status == "ok":
                     self.set_state(alias, sesi=self._sesi_label(alias))
                     self.log(alias, "checkpoint T-2 menit: sesi OK")
+                elif status == "ineligible":
+                    self.set_state(alias, sesi="TIDAK", status="TIDAK ELIGIBLE", error=detail)
+                    self.log(alias, f"tidak memenuhi syarat: {detail}", "ERR")
+                    return
                 elif status == "expired" and cfg.auto_relogin:
                     self.log(alias, "checkpoint T-2 menit: sesi habis; login ulang SSO ...", "WARN")
                     if not self._relogin_inline(acc):
@@ -460,73 +603,85 @@ class WarEngine:
             if client is None:
                 self._fail(alias, "cookie sesi tidak ada")
                 return
-            self.set_state(alias, captcha="VALIDASI…")
             self.log(alias, "pre-validasi captcha ...")
-            try:
-                ok, att, dur, err = self._prevalidate(client, cfg.captcha_max_attempts, deadline_ts)
-            except W.SessionExpired as exc:
-                self.log(alias, f"sesi habis saat pre-validasi: {exc}", "WARN")
-                if not self._relogin_inline(acc):
-                    return
-                client = self._client(alias)
-                if client is None:
-                    self._fail(alias, "cookie sesi tidak ada")
-                    return
-                try:
-                    ok, att, dur, err = self._prevalidate(client, cfg.captcha_max_attempts, deadline_ts)
-                except W.SessionExpired as exc2:
-                    self._fail(alias, f"sesi habis: {exc2}")
-                    return
-            if not ok:
-                self.set_state(alias, captcha="GAGAL")
+            client, ok, err = self._revalidate_captcha(client, acc, deadline_ts)
+            if client is None or not ok:
                 self._fail(alias, f"pre-validasi captcha gagal: {err}")
                 return
-            self.set_state(alias, captcha=f"VALID {att}x")
-            self.log(alias, f"captcha VALID ({att} percobaan, {dur:.2f} dtk)", "OK")
 
             # 2) Poll halaman sampai opsi lokasi pilihan enabled
-            poll_ts = max(time.time(), target_ts - cfg.poll_lead_s)
-            if not self._wait_until(poll_ts):
+            poll_ts = target_ts - cfg.poll_lead_s
+            _w0, _m0 = time.time(), time.monotonic()
+            if not self._wait_until(max(time.time(), poll_ts)):
                 return
+            if (time.time() - _w0) - (time.monotonic() - _m0) > 8.0:
+                self._fail(alias, "gap waktu besar sebelum poll (suspend/loncat jam) — dibatalkan")
+                return
+            # Pemanasan koneksi/DNS/TLS + pastikan sesi masih hidup tepat sebelum poll.
+            try:
+                W.parse_page(client.get_page())
+                self.log(alias, "koneksi hangat: GET halaman OK")
+            except W.NotEligible as exc:
+                self._fail(alias, f"tidak memenuhi syarat: {exc}", status="TIDAK ELIGIBLE")
+                return
+            except W.SessionExpired as exc:
+                self.log(alias, f"sesi habis saat pemanasan: {exc}", "WARN")
+                client, ok, err = self._revalidate_captcha(client, acc, deadline_ts)
+                if client is None or not ok:
+                    self._fail(alias, f"captcha gagal setelah relogin: {err}")
+                    return
+            except W.WarError as exc:
+                self.log(alias, f"pemanasan koneksi gagal (lanjut poll): {str(exc)[:100]}", "WARN")
+
             self.set_state(alias, status="POLL")
-            baseline = self._baseline.get(alias)
             prev_no = self._prev_ticket_no.get(alias)
             found: tuple[dict[str, str], W.Option] | None = None
             reqs = 0
             last_note = 0.0
+            err_streak = 0
+            libur_streak = 0
+            libur_since = 0.0
+            quota_streak = 0
+            quota_since = 0.0
+            target_date_label = W.tanggal_label_id(cfg.target)
+            last_wall, last_mono = time.time(), time.monotonic()
             while not self.stop_event.is_set() and time.time() < deadline_ts:
+                now_ts = time.time()
+                wall_dt = now_ts - last_wall
+                mono_dt = time.monotonic() - last_mono
+                if wall_dt - mono_dt > 8.0:
+                    self._fail(alias, f"gap waktu {wall_dt - mono_dt:.0f} dtk terdeteksi "
+                                      f"(suspend/loncat jam) — poll dihentikan", status="GAGAL")
+                    return
+                last_wall, last_mono = now_ts, time.monotonic()
                 try:
                     html = client.get_page()
                 except W.SessionExpired as exc:
                     self.log(alias, f"sesi habis saat poll: {exc}", "WARN")
-                    if not self._relogin_inline(acc):
-                        return
-                    client = self._client(alias)
-                    if client is None:
-                        self._fail(alias, "cookie sesi tidak ada")
-                        return
-                    self.set_state(alias, captcha="VALIDASI…")
-                    try:
-                        ok, att, dur, err = self._prevalidate(client, cfg.captcha_max_attempts, deadline_ts)
-                    except W.SessionExpired as exc2:
-                        self._fail(alias, f"sesi habis: {exc2}")
-                        return
-                    if not ok:
-                        self.set_state(alias, captcha="GAGAL")
+                    client, ok, err = self._revalidate_captcha(client, acc, deadline_ts)
+                    if client is None or not ok:
                         self._fail(alias, f"pre-validasi captcha gagal: {err}")
                         return
-                    self.set_state(alias, captcha=f"VALID {att}x")
                     continue
                 except W.WarError as exc:
-                    self.log(alias, f"poll error: {str(exc)[:100]}", "WARN")
-                    time.sleep(max(cfg.poll_interval, 0.2))
+                    err_streak += 1
+                    if err_streak <= 2 or err_streak % 10 == 0:
+                        self.log(alias, f"poll error #{err_streak}: {str(exc)[:100]}", "WARN")
+                    backoff = min(2.0, max(cfg.poll_interval, 0.15 * (2 ** min(err_streak, 4))))
+                    time.sleep(backoff + random.uniform(0.0, 0.05))
                     continue
+                err_streak = 0
                 reqs += 1
                 try:
                     fields, opts, _cap_t = W.parse_page(html)
+                except W.NotEligible as exc:
+                    self._fail(alias, f"tidak memenuhi syarat: {exc}", status="TIDAK ELIGIBLE")
+                    return
                 except W.WarError as exc:
-                    self.log(alias, f"parse error: {str(exc)[:100]}", "WARN")
-                    time.sleep(max(cfg.poll_interval, 0.2))
+                    err_streak += 1
+                    if err_streak <= 2 or err_streak % 10 == 0:
+                        self.log(alias, f"parse error #{err_streak}: {str(exc)[:100]}", "WARN")
+                    time.sleep(min(1.0, max(cfg.poll_interval, 0.1 * err_streak)))
                     continue
                 opt = W.pick_option(opts, acc.prefs())
                 if opt:
@@ -534,11 +689,46 @@ class WarEngine:
                     self.log(alias, f"SLOT DITEMUKAN (req {reqs}): {opt.date} | {opt.loc} | "
                                     f"sisa kuota {opt.kuota}", "OK")
                     break
-                now_ts = time.time()
+                # Deteksi dini setelah jendela buka (+5 dtk grace): libur / kuota habis.
+                # Wajib 3x poll berturut-turut dalam rentang >=2 dtk agar tidak salah bunuh.
+                if now_ts >= target_ts + 5.0:
+                    today_opts = [o for o in opts if o.date == target_date_label]
+                    if opts and not today_opts:
+                        if libur_streak == 0:
+                            libur_since = now_ts
+                        libur_streak += 1
+                        if libur_streak >= 3 and now_ts - libur_since >= 2.0:
+                            self._fail(alias, f"LIBUR: tidak ada jadwal untuk {target_date_label}",
+                                       status="LIBUR")
+                            return
+                    else:
+                        libur_streak = 0
+                    if today_opts and all(o.disabled for o in today_opts):
+                        quotas = [o.kuota for o in today_opts if o.kuota is not None]
+                        if quotas and max(quotas) <= 0:
+                            if quota_streak == 0:
+                                quota_since = now_ts
+                            quota_streak += 1
+                            if quota_streak >= 3 and now_ts - quota_since >= 2.0:
+                                self._fail(alias, "KUOTA HABIS: sisa kuota semua lokasi 0 "
+                                                  f"({W.quota_summary(today_opts)})",
+                                           status="KUOTA HABIS")
+                                return
+                        else:
+                            quota_streak = 0
+                    else:
+                        quota_streak = 0
                 if now_ts - last_note >= 3.0:
                     en = sum(1 for o in opts if not o.disabled)
+                    extra = ""
+                    if en == 0:
+                        extra = W.diagnose_options(
+                            opts, acc.prefs(), datetime.fromtimestamp(now_ts, WIB),
+                            target=cfg.target,
+                            taken_today=bool(self._had_target_ticket.get(alias)),
+                        )
                     self.log(alias, f"menunggu opsi {lokasi_name(acc.lokasi)} ... "
-                                    f"(req {reqs}, opsi {len(opts)}, enabled {en})")
+                                    f"(req {reqs}, opsi {len(opts)}, enabled {en}){extra}")
                     last_note = now_ts
                 time.sleep(max(0.02, cfg.poll_interval))
             if not found:
@@ -547,7 +737,7 @@ class WarEngine:
             fields, opt = found
             self.set_state(alias, status="SAVE…")
 
-            # 3) POST /save + retry
+            # 3) POST /save + retry (verifikasi riwayat dulu sebelum retry bila ambigu)
             attempt = 0
             success = False
             ticket: QR.TicketInfo | None = None
@@ -576,6 +766,9 @@ class WarEngine:
                         if client is None:
                             break
                         continue
+                    except W.NotEligible as exc:
+                        self._fail(alias, f"tidak memenuhi syarat: {exc}", status="TIDAK ELIGIBLE")
+                        return
                     except W.WarError as exc:
                         self.log(alias, f"render ulang gagal: {str(exc)[:100]}", "WARN")
                         continue
@@ -585,6 +778,9 @@ class WarEngine:
                     fields, opt = f2, opt2
                 attempt += 1
                 t_save = time.time()
+                msgs: list[str] = []
+                save_error = ""
+                resp = None
                 try:
                     resp = client.save(fields, opt.value, token)
                 except W.SessionExpired as exc:
@@ -595,50 +791,52 @@ class WarEngine:
                     last_error = "sesi habis saat /save"
                     continue
                 except W.WarError as exc:
-                    last_error = f"/save #{attempt} error: {str(exc)[:120]}"
+                    save_error = f"/save #{attempt} error: {str(exc)[:120]}"
+                    last_error = save_error
                     self.log(alias, last_error, "WARN")
-                    continue
-                msgs = W.extract_toastr(resp.text)
-                dur_ms = (time.time() - t_save) * 1000
-                self.log(alias, f"/save #{attempt}: HTTP {resp.status_code} | {dur_ms:.0f} ms | "
-                                f"toastr: {' | '.join(msgs) or '-'}")
+                if resp is not None:
+                    msgs = W.extract_toastr(resp.text)
+                    dur_ms = (time.time() - t_save) * 1000
+                    self.log(alias, f"/save #{attempt}: HTTP {resp.status_code} | {dur_ms:.0f} ms | "
+                                    f"toastr: {' | '.join(msgs) or '-'}")
                 low = " ".join(msgs).lower()
-                if any(k in low for k in ("berhasil", "sukses")):
-                    ticket, rows_now = self._verify_ticket(client, alias, baseline, prev_no, deadline_ts)
+                explicit_ok = bool(resp is not None and any(k in low for k in ("berhasil", "sukses")))
+                # Timeout/5xx/toastr error bisa berarti server sudah mencatat tiket:
+                # cek riwayat dulu sebelum memutuskan retry.
+                if not explicit_ok and time.time() < deadline_ts:
+                    t_chk, rows_chk = self._verify_ticket(
+                        client, alias, baseline, prev_no, deadline_ts, max_wait_s=1.5)
+                    if t_chk is not None:
+                        ticket, rows_now = t_chk, rows_chk
+                        self._baseline[alias] = rows_chk if rows_chk is not None else baseline
+                        self._prev_ticket_no[alias] = t_chk.no
+                        last_error = ""
+                        self.log(alias, f"riwayat berisi tiket baru #{t_chk.no} — "
+                                        f"save dianggap sukses", "OK")
+                        success = True
+                        break
+                if explicit_ok:
+                    ticket, rows_now = self._verify_ticket(
+                        client, alias, baseline, prev_no, deadline_ts)
                     if rows_now is not None and baseline is not None and rows_now > baseline:
                         self._baseline[alias] = rows_now
                     if ticket is not None:
                         self._prev_ticket_no[alias] = ticket.no
                     success = True
                     break
-                last_error = (" | ".join(msgs) or f"HTTP {resp.status_code} tanpa pesan")[:200]
+                if not save_error:
+                    last_error = (" | ".join(msgs) or
+                                  (f"HTTP {resp.status_code} tanpa pesan" if resp is not None
+                                   else "save gagal tanpa respons"))[:200]
                 if attempt >= cfg.max_attempts or time.time() >= deadline_ts:
                     break
                 # Flag captcha selalu dikonsumsi /save → re-validasi captcha.
-                self.set_state(alias, captcha="VALIDASI…")
                 self.log(alias, "save gagal; re-validasi captcha ...", "WARN")
-                try:
-                    ok2, att2, dur2, err2 = self._prevalidate(
-                        client, cfg.captcha_max_attempts, deadline_ts)
-                except W.SessionExpired as exc:
-                    self.log(alias, f"sesi habis saat re-validasi: {exc}", "WARN")
-                    if not self._relogin_inline(acc):
-                        break
-                    client = self._client(alias)
-                    if client is None:
-                        break
-                    try:
-                        ok2, att2, dur2, err2 = self._prevalidate(
-                            client, cfg.captcha_max_attempts, deadline_ts)
-                    except W.SessionExpired as exc2:
-                        last_error = f"sesi habis: {exc2}"
-                        break
-                if not ok2:
-                    self.set_state(alias, captcha="GAGAL")
-                    last_error = f"re-validasi captcha gagal: {err2}"
+                client, ok2, err2 = self._revalidate_captcha(client, acc, deadline_ts)
+                if client is None or not ok2:
+                    if err2:
+                        last_error = f"re-validasi captcha gagal: {err2}"
                     break
-                self.set_state(alias, captcha=f"VALID {att2}x")
-                self.log(alias, f"captcha VALID lagi ({att2} percobaan, {dur2:.2f} dtk)", "OK")
 
             if not success:
                 self._fail(alias, last_error or "save gagal")
@@ -649,7 +847,7 @@ class WarEngine:
                 try:
                     day = cfg.target.astimezone(WIB).strftime("%Y%m%d")
                     png_path = state_dir(create=True) / "tickets" / day / f"{alias}.png"
-                    QR.save_qr_png(ticket.qr_data, png_path)
+                    QR.save_qr_png(ticket.qr_data, png_path, ticket=ticket, alias=alias)
                     self._tickets[alias] = ticket
                     date_tail = ticket.date.split(",")[-1].strip() if "," in ticket.date else ticket.date
                     tiket_label = f"#{ticket.no} · {date_tail} · {ticket.location}"[:52]
@@ -678,6 +876,29 @@ class WarEngine:
     def run(self) -> dict[str, Any]:
         self._started_at = time.time()
         accounts = list(self.accounts)
+        if self.cfg.use_lock and accounts:
+            day = self.cfg.target.astimezone(WIB).strftime("%Y%m%d")
+            lock = warlock.WarLock(day, target=self.cfg.target.strftime("%Y-%m-%d %H:%M"),
+                                   label="war-engine")
+            try:
+                lock.acquire()
+            except warlock.WarLockBusy as exc:
+                self._lock_error = str(exc)
+                self.log(None, f"kunci war: {exc} — proses ini berhenti", "ERR")
+                self._finished_at = time.time()
+                summary = self.summary()
+                summary["lock_error"] = self._lock_error
+                self._emit("done", None, summary=summary, result_path="")
+                return summary
+            self._lock = lock
+        try:
+            return self._run_locked(accounts)
+        finally:
+            if self._lock is not None:
+                self._lock.release()
+                self._lock = None
+
+    def _run_locked(self, accounts: list[Account]) -> dict[str, Any]:
         # Buang token lama supaya tidak pernah terpakai sebelum tahap token selesai.
         for acc in accounts:
             try:
@@ -737,6 +958,7 @@ class WarEngine:
             "sukses": sum(1 for v in st.values()
                           if v.get("status") in ("QR OK", "SUKSES", "SUKSES (QR tunda)")),
             "qr_ok": sum(1 for v in st.values() if v.get("qr") == "OK"),
+            "lock_error": self._lock_error,
             "accounts": {
                 alias: {
                     "status": v.get("status"),
@@ -816,6 +1038,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--target", default="10:00", help="HH:MM WIB (default 10:00)")
     ap.add_argument("--now", action="store_true", help="target = sekarang (lewati jadwal)")
     ap.add_argument("--check-sessions", action="store_true", help="cek sesi tiap akun lalu keluar")
+    ap.add_argument("--only", default="", help="hanya akun alias ini (pisahkan koma)")
     ap.add_argument("--no-telegram", action="store_true")
     ap.add_argument("--no-auto-relogin", action="store_true")
     ap.add_argument("--poll", type=float, default=0.12)
@@ -831,6 +1054,14 @@ def main() -> int:
     except ValueError as exc:
         print(f"ERR: {exc}")
         return 2
+    only = [x.strip() for x in (args.only or "").split(",") if x.strip()]
+    if only:
+        known = {a.alias for a in accounts}
+        missing = [x for x in only if x not in known]
+        if missing:
+            print(f"ERR: alias tidak dikenal: {', '.join(missing)}")
+            return 2
+        accounts = [a for a in accounts if a.alias in only]
     if not accounts:
         print(f"belum ada akun di {A.accounts_file()}")
         return 2
@@ -868,7 +1099,10 @@ def main() -> int:
 
     engine = WarEngine(accounts, cfg, emit=emit)
     print(f"target {target.strftime('%Y-%m-%d %H:%M:%S')} WIB | {len(accounts)} akun", flush=True)
-    engine.run()
+    summary = engine.run()
+    if summary.get("lock_error"):
+        print(f"ERR: {summary['lock_error']}")
+        return 3
     return 0
 
 
